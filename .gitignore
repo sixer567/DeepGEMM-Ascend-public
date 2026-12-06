@@ -25,3 +25,5 @@ export_only_prof_dir
 
 # Profiling
 profiling/
+.megamoe-runs/
+megamoe_ep*_timer[01]_*/

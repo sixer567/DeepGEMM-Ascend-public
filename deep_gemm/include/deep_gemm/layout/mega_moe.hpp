@@ -15,6 +15,10 @@ constexpr uint32_t kNumProgressShards = 4;
 constexpr uint8_t kMetadataPrefixesReady = 1, kMetadataComplete = 2;
 constexpr uint32_t kNumMaxRanks = 256, kNumMaxExperts = 1024, kNumMaxLocalExperts = 512;
 
+constexpr __aicore__ bool supports_combine_urma(uint32_t num_ranks) {
+    return num_ranks == 8 or num_ranks == 16 or num_ranks == 32 or num_ranks == 64;
+}
+
 using deep_gemm::layout::SymBuffer;
 
 // Align major GM buffer regions to 512 bytes; L2 sectors are 128 bytes
@@ -28,6 +32,11 @@ constexpr uint32_t kCountArrivalBit = 1u << 24;
 constexpr uint32_t kCountValueMask = kCountArrivalBit - 1;
 // Fast-metadata slots assume unique experts per token and num_tokens <= kNumFastSrcSlotsPerExpert
 constexpr uint32_t kRecordArrivalBit = 1u << 31, kNumFastSrcSlotsPerExpert = kNumCompletionMBlocks * BLOCK_M;
+// Non-canonical BF16 NaN sentinel for barrier-free combine polling (hardware FP units emit canonical qNaN 0x7FC0)
+constexpr uint16_t kCombineSentinelU16 = 0x7F81u;
+constexpr uint32_t kCombineSentinelU32 = (uint32_t{kCombineSentinelU16} << 16) | kCombineSentinelU16;
+constexpr uint64_t kCombineSentinelU64 = (uint64_t{kCombineSentinelU32} << 32) | kCombineSentinelU32;
+constexpr uint32_t kNumRecvCountSlots = 2;
 
 // Routed progress counts cores or GEMM N blocks
 enum ProgressStage : uint32_t {
@@ -44,6 +53,38 @@ static constexpr __aicore__ auto ceil_div(lhs_t value, rhs_t divisor) -> decltyp
     return (value + divisor - 1) / divisor;
 }
 
+constexpr __aicore__ bool supports_pod_union(uint32_t num_ranks) { return num_ranks == 32 or num_ranks == 64; }
+
+enum class PodUnionSync : uint32_t {kOff = 0, kV2 = 2, kV3 = 3, kV4 = 4, kV5 = 5};
+constexpr uint32_t kPodFixedMSchedule = 1, kPodLagSchedule = 2;
+
+// V4 按原来的 FRAC_MN 均分方式计算 M 行区间，通信分组只在区间上取交集。
+struct ExpertBlockRows { uint32_t begin, end; };
+static constexpr __aicore__ __attribute__((always_inline)) ExpertBlockRows get_expert_block_rows(
+    uint32_t tokens, uint32_t blocks, uint32_t block) {
+    const uint32_t fracs = (tokens + FRAC_MN - 1) / FRAC_MN;
+    const uint32_t per_block = fracs / blocks;
+    const uint32_t larger = fracs % blocks;
+    const uint32_t begin = (block * per_block + (block < larger ? block : larger)) * FRAC_MN;
+    const uint32_t end = begin + (per_block + (block < larger)) * FRAC_MN;
+    return {begin, end < tokens ? end : tokens};
+}
+
+constexpr uint32_t kPodUnionMixed = 2;
+enum class PodLagPhase : uint32_t { kD1, kD2, kC1, kC2 };
+struct PodLagLimits { uint32_t pull, push; };
+static constexpr __aicore__ __attribute__((always_inline)) PodLagLimits get_pod_lag_limits(PodLagPhase phase, uint32_t split, uint32_t blocks) {
+    if (phase == PodLagPhase::kD1)
+        return {split, split};
+    if (phase == PodLagPhase::kD2)
+        return {blocks, 0};
+    return {blocks, phase == PodLagPhase::kC1 ? split : blocks};
+}
+static constexpr __aicore__ __attribute__((always_inline)) uint32_t get_pod_union_traffic(
+    ExpertBlockRows rows, uint32_t split, uint32_t first_group) {
+    return rows.end <= split ? first_group : (rows.begin >= split ? first_group ^ 1u : kPodUnionMixed);
+}
+
 // Fixed shape and registered token capacity
 struct Config {
     uint32_t num_ranks;
@@ -53,6 +94,11 @@ struct Config {
     uint32_t num_topk;
     uint32_t hidden;
     uint32_t intermediate_hidden;
+    PodUnionSync pod_union_sync = PodUnionSync::kOff;
+    bool combine_sentinel = false;
+
+    const bool pod_union_phases = pod_union_sync == PodUnionSync::kV2 or pod_union_sync == PodUnionSync::kV3;
+    const bool pod_union_fixed_m = pod_union_sync == PodUnionSync::kV4 or pod_union_sync == PodUnionSync::kV5;
 
     const uint32_t shared_intermediate_hidden = num_shared_experts * intermediate_hidden;
     const uint32_t num_input_sf_pairs = hidden / MX_SF_DIVISOR;
@@ -72,6 +118,8 @@ struct Config {
     const uint64_t src_m_end_ub_stride = aligned(num_ranks, 32 / sizeof(uint32_t));
     const uint64_t src_m_end_gm_stride = aligned(src_m_end_ub_stride, kL2SectorBytes / sizeof(uint32_t));
 
+    constexpr __aicore__ uint32_t get_pod_union_group_ranks() const { return num_ranks / 2; }
+
     // N-block counts used by all three pipelines
     constexpr __aicore__ uint32_t get_num_linear1_n_blocks() const { return intermediate_hidden / (BLOCK_N / 2); }
     constexpr __aicore__ uint32_t get_num_linear2_n_blocks() const { return hidden / BLOCK_N; }
@@ -82,7 +130,7 @@ struct Config {
         const uint64_t normal_blocks = ceil_div(static_cast<uint64_t>(num_ranks) * num_max_tokens_per_rank * num_topk, BLOCK_M);
         const uint32_t ll_tokens = num_max_tokens_per_rank < kNumFastSrcSlotsPerExpert ? num_max_tokens_per_rank : kNumFastSrcSlotsPerExpert;
         const uint64_t ll_blocks = ceil_div(static_cast<uint64_t>(num_ranks) * ll_tokens * num_topk, BLOCK_M / 2);
-        return (normal_blocks > ll_blocks ? normal_blocks : ll_blocks) + num_experts / num_ranks;
+        return (normal_blocks > ll_blocks ? normal_blocks : ll_blocks) + (pod_union_phases ? 2 : 1) * (num_experts / num_ranks);
     }
 
     template <bool kLowLatency>
@@ -114,13 +162,26 @@ struct Config {
         return (src_idx / 8 * (num_experts / num_ranks) + local_expert_idx) * 8 + src_idx % 8;
     }
 
-    constexpr __aicore__ __attribute__((always_inline)) uint64_t get_expert_recv_idx(uint32_t src_rank_idx, uint32_t local_expert_idx) const {
+    constexpr __aicore__ __attribute__((always_inline)) uint64_t get_expert_recv_idx(
+        uint32_t src_rank_idx, uint32_t local_expert_idx, uint32_t slot_idx = 0) const {
         // Use fixed source slices within the existing count allocation.
-        return static_cast<uint64_t>(src_rank_idx) * (kNumMaxExperts / num_ranks) + local_expert_idx;
+        return static_cast<uint64_t>(slot_idx) * kNumMaxExperts +
+               static_cast<uint64_t>(src_rank_idx) * (kNumMaxExperts / num_ranks) + local_expert_idx;
     }
 
     constexpr __aicore__ __attribute__((always_inline)) uint64_t get_combine_m_idx(uint64_t slot_idx, uint64_t token_idx) const {
         return slot_idx * num_max_tokens_per_rank + token_idx;
+    }
+
+    template <bool kLowLatency>
+    constexpr __aicore__ uint32_t get_combine_window_end(uint32_t block, uint32_t total_blocks, uint32_t phase0_blocks) const {
+        const uint32_t end = aligned(block + 1, kNumCompletionMBlocks);
+        // AIC 回绕和 AIV1 归还源槽共用结束点。相位内的尾窗可以提前收口。
+        if (pod_union_phases or not kLowLatency) {
+            const uint32_t limit = pod_union_phases and block < phase0_blocks ? phase0_blocks : total_blocks;
+            return end < limit ? end : limit;
+        }
+        return end;
     }
 
     constexpr __aicore__ uint32_t get_ring_block_idx(uint32_t pool_block_idx) const {
@@ -201,11 +262,18 @@ public:
     Buffer<uint64_t, kL2SectorBytes> dispatch_epoch{next_offset, 1};
     Buffer<RetiredState, kL2SectorBytes> retired{next_offset, 1};
     Buffer<uint64_t, kL2SectorBytes> combine_ready_prefix{next_offset, kNumMaxRanks};
-    // Zero means absent; kCountArrivalBit | count publishes a record set, including count zero
-    Buffer<uint32_t> expert_recv_count{next_offset, kNumMaxExperts};
+    // Zero means absent; kCountArrivalBit | count publishes a record set, including count zero.
+    // Sentinel mode double-buffers expert_recv_count by (epoch & 1) to avoid per-step peer retirement checks.
+    Buffer<uint32_t> expert_recv_count{next_offset, static_cast<uint64_t>(config.combine_sentinel ? kNumRecvCountSlots : 1u) * kNumMaxExperts};
     Buffer<uint32_t> expert_recv_stats{next_offset, kNumMaxExperts};
     Buffer<uint64_t> fast_src_metadata{next_offset, static_cast<uint64_t>(kNumMaxExperts) * kNumFastSrcSlotsPerExpert, kNumBufferAlignmentBytes};
     Buffer<uint32_t> routed_m_block_count{next_offset, 1, kL2SectorBytes};
+    // v3 的本 rank 到达计数每轮由 AIC 清零，与当前视图的 shape 无关。
+    Buffer<uint32_t, kL2SectorBytes> pod_phase0_blocks{next_offset, config.pod_union_phases ? 1u : 0u};
+    Buffer<uint32_t, kL2SectorBytes> pod_phase0_drained{next_offset, config.pod_union_sync == PodUnionSync::kV3 ? 1u : 0u};
+    Buffer<uint32_t, kL2SectorBytes> pod_v4_schedule_ready{next_offset, config.pod_union_fixed_m ? 1u : 0u};
+    // 高位为流量组，低 24 位为当前连续段的结束 block。
+    Buffer<uint32_t> pod_v4_segments{next_offset, config.pod_union_fixed_m ? num_max_progress_blocks : 0u, kL2SectorBytes};
 
     // Reserved by the base; only active counters are reset by the kernel.
     struct {
@@ -219,7 +287,7 @@ public:
     };
 
     Buffer<uint32_t> expert_src_m_end{next_offset, (config.num_experts / config.num_ranks) * config.src_m_end_gm_stride, kNumBufferAlignmentBytes};
-    Buffer<uint32_t> expert_src_m_stride{next_offset, config.num_experts / config.num_ranks, kL2SectorBytes};
+    Buffer<uint32_t> expert_src_m_stride{next_offset, ((config.pod_union_phases or config.pod_union_fixed_m) ? 2 : 1) * (config.num_experts / config.num_ranks), kL2SectorBytes};
     // Per expert/source/slot: weight bits [63:32], source token-topk index [31:0]
     Buffer<uint64_t> src_token_metadata{next_offset, config.num_src_indices, kNumBufferAlignmentBytes};
     Buffer<uint32_t> expert_token_topk_idx{next_offset, config.num_src_indices, kNumBufferAlignmentBytes};

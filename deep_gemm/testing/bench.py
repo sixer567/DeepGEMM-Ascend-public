@@ -7,6 +7,7 @@ import json
 import os
 import shutil
 import struct
+import subprocess
 import sys
 import tempfile
 import threading
@@ -300,6 +301,7 @@ def bench_msprof(
         return_all_kernels: bool = False,
         suppress_verbose_output: bool = True,
         backend: Literal['slow', 'fast', 'persistent'] = 'persistent',
+        sample_csv: Path | None = None,
     ) -> KernelProfile | list[KernelProfile | None] | dict[str, KernelProfile]:
     """Profile kernel(s) with pipe utilization from a selected PMU backend.
 
@@ -329,6 +331,8 @@ def bench_msprof(
         raise ValueError(f'Unsupported profiler backend: {backend}')
     if num_warmups < 0 or num_tests <= 0:
         raise ValueError('num_warmups must be non-negative and num_tests must be positive')
+    if sample_csv is not None and (backend != 'fast' or not isinstance(kernel_names, str)):
+        raise ValueError('sample_csv requires the fast backend and one kernel name')
     barrier_comm_profiling &= int(os.environ.get('EP_DISABLE_BARRIER_PROFILING', 0)) == 0
 
     import torch
@@ -395,7 +399,9 @@ def bench_msprof(
 
             prof_path = Path(prof.prof_if.prof_path)
             if backend == 'fast':
-                profiles = _parse_ffts_profile(prof_path)
+                profiles = _parse_ffts_profile(prof_path, sample_csv, kernel_names, num_tests)
+                if sample_csv is not None:
+                    _archive_msprof_json(prof_path, sample_csv.with_suffix(''))
             else:
                 profiles = _parse_kernel_details_csv(prof_path)
 
@@ -407,7 +413,23 @@ def bench_msprof(
     return _select_profiles(profiles, kernel_names, return_all_kernels)
 
 
-def _parse_ffts_profile(prof_path: Path) -> dict[str, KernelProfile]:
+def _archive_msprof_json(prof_path: Path, destination: Path):
+    projects = [path for path in prof_path.rglob('PROF_*') if path.is_dir()]
+    if len(projects) != 1:
+        raise RuntimeError(f'Expected one CANN profiling project under {prof_path}, found {projects}')
+    project = projects[0]
+    subprocess.run(['msprof', '--export=on', '--type=text', f'--output={project}'], check=True)
+    exported = project / 'mindstudio_profiler_output'
+    traces = sorted(exported.rglob('*.json'))
+    if not any(path.name.startswith('msprof_') and path.stat().st_size > 2 for path in traces):
+        raise RuntimeError(f'msprof did not export a timeline under {exported}')
+    for path in traces:
+        target = destination / path.relative_to(exported)
+        target.parent.mkdir(parents=True, exist_ok=True)
+        shutil.copy2(path, target)
+
+
+def _parse_ffts_profile(prof_path: Path, sample_csv=None, kernel_query=None, num_tests=None) -> dict[str, KernelProfile]:
     """Parse ffts_profile.data and correlate with kernel names.
 
     Returns {kernel_name: KernelProfile} with averaged metrics across iterations.
@@ -436,6 +458,7 @@ def _parse_ffts_profile(prof_path: Path) -> dict[str, KernelProfile]:
     # Parse ffts_profile records (128 bytes each)
     # Mix kernels produce AIC and AIV records for the same task ID.
     kernels: dict[str, _KernelSamples] = defaultdict(_KernelSamples)
+    timed_tasks = {}
     for f in prof_path.rglob('ffts_profile*'):
         if f.name.endswith('.done') or f.stat().st_size == 0:
             continue
@@ -444,12 +467,26 @@ def _parse_ffts_profile(prof_path: Path) -> dict[str, KernelProfile]:
             if pmu.total_cycles == 0:
                 continue
             name = task_to_name.get(pmu.task_id, '<unknown>')
+            if sample_csv is not None and kernel_query in name and pmu.is_main:
+                if pmu.task_id in timed_tasks or pmu.end_ns <= pmu.start_ns:
+                    raise RuntimeError(f'Invalid main PMU duration for task {pmu.task_id}')
+                timed_tasks[pmu.task_id] = pmu
             sample = pmu.to_pipe_sample()
             if pmu.is_aiv:
                 kernels[name].aiv.append(sample)
             else:
                 kernels[name].aic.append(sample)
 
+    if sample_csv is not None:
+        if len(timed_tasks) != num_tests:
+            raise RuntimeError(f'{kernel_query}: expected {num_tests} measured launches, got {len(timed_tasks)}')
+        sample_csv.parent.mkdir(parents=True, exist_ok=True)
+        with sample_csv.open('w', newline='') as out:
+            writer = csv.writer(out)
+            writer.writerow(('iteration', 'task_id', 'start_ns', 'end_ns', 'duration_us'))
+            for step, pmu in enumerate(sorted(timed_tasks.values(), key=lambda p: p.start_ns), 1):
+                writer.writerow((step, pmu.task_id, pmu.start_ns, pmu.end_ns, pmu.dur_ns / 1000))
+                kernels[task_to_name[pmu.task_id]].durations_ns.append(pmu.dur_ns)
     return _make_profiles(kernels)
 
 

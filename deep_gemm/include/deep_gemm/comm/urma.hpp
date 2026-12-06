@@ -1,6 +1,7 @@
 #pragma once
 
 #include <deep_gemm/ascend.hpp>
+#include <deep_gemm/comm/combine_qp_layout.hpp>
 #include <hcomm/hcomm.h>
 #include <utils/debug/asc_assert.h>
 
@@ -65,7 +66,9 @@ struct Jetty {
                 nop[word_idx] = 0;
         }
         assert(channels != nullptr);
-        const auto table = static_cast<__gm__ uint64_t*>(channels);
+        const auto lane = combine_lane(core_idx, rank_idx, kNumRanks);
+        const auto table = static_cast<__gm__ uint64_t*>(channels) +
+                           combine_lane_table_offset(lane, kNumAICores, kNumRanks);
         const auto channel = reinterpret_cast<__gm__ AscendC::ChannelEntity*>(asc_load_dev(table + core_idx));
         assert(channel->sqNum > 0 and channel->cqNum > 0);
         const auto sq = channel->sqContextAddr[AscendC::HCOMM_URMA_DEFAULT_QP_IDX].contextInfo.ubJfs;
@@ -89,14 +92,16 @@ struct Jetty {
         state->completed = asc_load_dev(reinterpret_cast<__gm__ uint32_t*>(state->cq_tail));
 
         for (uint32_t peer_idx = 0; peer_idx < kNumRanks; ++ peer_idx) {
-            if (peer_idx == rank_idx)
+            auto& peer = state->peers[peer_idx];
+            const auto handle = asc_load_dev(table + kNumAICores + peer_idx);
+            peer.size = 0;
+            if (handle == 0)
                 continue;
-            const uint32_t peer_slot = peer_idx < rank_idx ? peer_idx : peer_idx - 1;
-            const auto peer_channel = reinterpret_cast<__gm__ AscendC::ChannelEntity*>(asc_load_dev(table + peer_slot));
+            const auto peer_channel = reinterpret_cast<__gm__ AscendC::ChannelEntity*>(handle);
             assert(peer_channel->remoteBufferNum == 1);
             const auto remote = peer_channel->remoteBufferAddr[0].bufferInfo.rma;
             const auto context = peer_channel->sqContextAddr[AscendC::HCOMM_URMA_DEFAULT_QP_IDX].contextInfo.ubJfs;
-            auto& peer = state->peers[peer_idx];
+            assert(remote.addr != 0 and remote.size != 0);
             peer.tp_token = static_cast<uint64_t>(context.tpID) | (1ULL << 24) |
                             (static_cast<uint64_t>(remote.protectionInfo.memInfo.ub.tokenId) << 32);
             peer.token_value = remote.protectionInfo.memInfo.ub.tokenValue;
@@ -108,6 +113,10 @@ struct Jetty {
                 peer.eid[1] |= static_cast<uint64_t>(context.remoteEID[byte_idx + 8]) << (8 * byte_idx);
             }
         }
+    }
+
+    __aicore__ bool has_peer(uint32_t peer_idx) const {
+        return state->peers[peer_idx].size != 0;
     }
 
     // Acquire the stage before filling WRITEs from its first slot.
@@ -162,6 +171,16 @@ struct Jetty {
         wqe[0] = (wqe[0] & ~position_mask) | owner | (head & (state->sq_depth - 1));
         has_nop = true;
         return head + 1;
+    }
+
+    // Last WRITE fences prior WRITEs and produces the batch CQE itself.
+    __aicore__ void checkpoint_last_write() {
+        assert(num_written_wqes > 0 and not has_nop);
+        const auto wqe = wqe_stages +
+            (static_cast<uint64_t>(stage_idx) * kNumWQEPerStage + num_written_wqes - 1) *
+            kNumWQEBBBytes / sizeof(uint64_t);
+        wqe[0] |= (4ULL << 16) | (1ULL << 19) | (1ULL << 21);
+        ++state->completions;
     }
 
     // Copy WRITEs across at most one SQ wrap, then copy the optional NOP separately.

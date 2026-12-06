@@ -50,9 +50,11 @@ private:
     };
 
 public:
-    void init_urma(uint32_t num_jetties) {
+    void init_urma(uint32_t num_jetties, const std::vector<uint32_t>& rank_hosts) {
         if (urma == nullptr)
-            urma = std::make_unique<UrmaChannels>(comm, buffer, num_bytes, rank_idx, num_ranks, num_jetties, memory_tag);
+            urma = std::make_unique<UrmaChannels>(comm, buffer, num_bytes, rank_idx, num_ranks, num_jetties,
+                                                  memory_tag, rank_hosts);
+        DJ_HOST_ASSERT(urma->rank_hosts == rank_hosts, "Rank {} changed Combine URMA rank topology", rank_idx);
     }
 
     static std::shared_ptr<HCCLSymmetricBuffer> acquire(
