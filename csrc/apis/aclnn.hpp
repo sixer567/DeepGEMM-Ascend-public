@@ -1,5 +1,7 @@
 #pragma once
 
+#include <type_traits>
+
 #include <pybind11/pybind11.h>
 #include <torch/torch.h>
 #include <acl/acl.h>
@@ -287,9 +289,18 @@ static void batched_syrk(const torch::Tensor& a, const torch::Tensor& d) {
 
     uint64_t ws_size = 0;
     aclOpExecutor* executor = nullptr;
-    DJ_ACL_CHECK(aclnnGemmSyrkGetWorkspaceSize(
-        t_a, t_d, nullptr, zero, false, "full", &ws_size, &executor
-    ));
+    // Some CANN headers require an explicit cube math mode for the same BF16 operation.
+    auto get_workspace_size = [&](auto api, auto&... operands) {
+        if constexpr (std::is_invocable_v<decltype(api), decltype(operands)..., uint64_t*, aclOpExecutor**>) {
+            return api(operands..., &ws_size, &executor);
+        } else {
+            return api(operands..., int8_t{0}, &ws_size, &executor);
+        }
+    };
+    const bool transpose = false;
+    const auto alpha = nullptr;
+    const char* const fill_mode = "full";
+    DJ_ACL_CHECK(get_workspace_size(aclnnGemmSyrkGetWorkspaceSize, t_a, t_d, alpha, zero, transpose, fill_mode));
 
     void* ws_ptr = nullptr;
     torch::Tensor ws_tensor;

@@ -172,7 +172,8 @@ def fp8_fp4_mega_moe(y: torch.Tensor,
                      fast_math: bool = True,
                      rms_weight: torch.Tensor | None = None,
                      *, rms_eps: float | None = None,
-                     low_latency: bool | None = None) -> None:
+                     low_latency: bool | None = None,
+                     before_launch=None) -> None:
     """Combine into BF16/FP32 y, optionally applying FP32 RMSNorm with matching rms_weight.
 
     If `low_latency` is specified, all ranks in the group must pass the same value;
@@ -192,5 +193,5 @@ def fp8_fp4_mega_moe(y: torch.Tensor,
         recipe,
         activation, activation_clamp,
         fast_math,
-        rms_weight, rms_eps, low_latency
+        rms_weight, rms_eps, low_latency, before_launch
     )

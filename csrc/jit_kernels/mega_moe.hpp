@@ -1,6 +1,7 @@
 #pragma once
 
 #include <torch/types.h>
+#include <functional>
 
 #include <deep_gemm/layout/mega_moe.hpp>
 
@@ -20,6 +21,7 @@ struct MegaMoEArgs {
     void* rms_weight;
     float rms_eps;
     std::optional<bool> low_latency;
+    std::function<void()> before_launch;
 };
 
 static void launch_mega_moe(const MegaMoEArgs& args) {
@@ -59,6 +61,8 @@ static void __instantiate() {{
     }
     const auto kernel = jit->compile("mega_moe", code);
 
+    if (args.before_launch)
+        args.before_launch();
     const auto stream = get_current_npu_stream();
     jit->launch(kernel, {.stream = stream, .num_blocks = kNumAICores},
                 args.y.data_ptr(), args.cumulative_local_expert_recv_stats, args.weights, args.num_tokens, args.activation_clamp,

@@ -20,6 +20,7 @@
 #include "../backends/hccl.hpp"
 #include "../jit/jit.hpp"
 #include "../jit_kernels/mega_moe.hpp"
+#include "../jit_kernels/clock_align.hpp"
 
 namespace deep_gemm::mega_moe {
 
@@ -158,7 +159,8 @@ static void fp8_fp4_mega_moe(
     const bool& fast_math,
     const std::optional<torch::Tensor>& rms_weight,
     const std::optional<float>& rms_eps,
-    const std::optional<bool>& low_latency
+    const std::optional<bool>& low_latency,
+    const std::function<void()>& before_launch = {}
 ) {
     // Config checks
     const auto [rm, rn, rk] = recipe;
@@ -228,6 +230,7 @@ static void fp8_fp4_mega_moe(
         .rms_weight = rms_weight.has_value() ? rms_weight->data_ptr() : nullptr,
         .rms_eps = rms_eps.value_or(0.0f),
         .low_latency = low_latency,
+        .before_launch = before_launch,
     });
 }
 
@@ -238,6 +241,34 @@ static void register_apis(py::module_& m) {
              py::arg("rank_idx"), py::arg("num_ranks"), py::arg("hccl_group_name"), py::arg("num_bytes"))
         .def_readonly("buffer", &SymmBuffer::buffer)
         .def_readonly("buffer_ptrs", &SymmBuffer::buffer_ptrs);
+    m.attr("_clock_align_mailbox_bytes") = sizeof(clock_align::Mailbox);
+    m.attr("_clock_align_samples") = clock_align::kSamples;
+    m.def("_clock_align_warmup", [] {
+        clock_align::compile_sync();
+        clock_align::compile_sleep_until();
+    });
+    m.def("_clock_align_sample", [](const SymmBuffer& handle, uint32_t rank, const torch::Tensor& samples) {
+        const auto& buffer = handle.buffer;
+        const auto world = handle.buffer_ptrs.size();
+        TORCH_CHECK(rank < world and world <= layout::kNumMaxRanks and
+                    buffer.nbytes() == world * sizeof(clock_align::Mailbox) and
+                    reinterpret_cast<uintptr_t>(buffer.data_ptr()) == static_cast<uint64_t>(handle.buffer_ptrs[rank]),
+                    "clock-align requires a dedicated symmetric mailbox and its local rank");
+        TORCH_CHECK(samples.device() == buffer.device() and samples.is_contiguous() and
+                    samples.scalar_type() == torch::kInt64 and samples.dim() == 2 and
+                    samples.size(0) == clock_align::kSamples and samples.size(1) == clock_align::kSampleWords,
+                    "invalid clock-align sample tensor");
+        const c10::DeviceGuard guard(buffer.device());
+        clock_align::launch_sync(buffer.data_ptr(), handle.buffer_offsets.data_ptr<int64_t>(), rank,
+                                 static_cast<uint32_t>(world), samples.data_ptr<int64_t>());
+    });
+    m.def("_clock_align_sleep_until", [](uint64_t deadline, const torch::Tensor& cycles) {
+        TORCH_CHECK(cycles.device().type() == c10::DeviceType::PrivateUse1 and cycles.is_contiguous() and
+                    cycles.scalar_type() == torch::kInt64 and cycles.dim() == 1 and cycles.numel() == 2,
+                    "invalid clock-align release tensor");
+        const c10::DeviceGuard guard(cycles.device());
+        clock_align::launch_sleep_until(deadline, cycles.data_ptr<int64_t>());
+    });
     m.def("get_symm_buffer_size_for_mega_moe", &get_symm_buffer_size_for_mega_moe,
           py::arg("num_ranks"), py::arg("num_experts"), py::arg("num_max_tokens_per_rank"), py::arg("num_topk"),
           py::arg("hidden"), py::arg("intermediate_hidden"), py::arg("mma_type"), py::arg("activation"),
@@ -250,7 +281,8 @@ static void register_apis(py::module_& m) {
           py::arg("num_experts"), py::arg("num_topk"), py::arg("hidden"),
           py::arg("intermediate_hidden"), py::arg("num_shared_experts"), py::arg("recipe"),
           py::arg("activation"), py::arg("activation_clamp_opt"), py::arg("fast_math"),
-          py::arg("rms_weight") = py::none(), py::arg("rms_eps") = py::none(), py::arg("low_latency") = py::none());
+          py::arg("rms_weight") = py::none(), py::arg("rms_eps") = py::none(), py::arg("low_latency") = py::none(),
+          py::arg("before_launch") = py::none());
 }
 
 } // namespace deep_gemm::mega_moe
