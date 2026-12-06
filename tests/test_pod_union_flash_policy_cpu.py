@@ -26,11 +26,13 @@ class FlashCombinePolicyTests(unittest.TestCase):
 
         class Buffer:
             def __init__(self, group, experts, capacity, topk, hidden, intermediate,
-                         num_shared_experts, base=None, *, union_sync=None, union_port_ids=None):
+                         num_shared_experts, base=None, *, union_sync=None, union_port_ids=None,
+                         combine_sentinel=False):
                 self.sync = base.sync if base else union_sync
+                self._combine_sentinel = base._combine_sentinel if base else bool(combine_sentinel)
                 self.capacity = capacity
                 if base is None:
-                    roots.append((self.sync, capacity))
+                    roots.append((self.sync, self._combine_sentinel, capacity))
                     self.port_ids = union_port_ids
                 else:
                     assert base.capacity >= capacity
@@ -68,10 +70,11 @@ class FlashCombinePolicyTests(unittest.TestCase):
             torch=SimpleNamespace(npu=SimpleNamespace(empty_cache=lambda: None)),
             groupby=groupby, MegaMoECase=Case, dist_print=lambda *args, **kwargs: None,
             benchmark=lambda case, *args, **kwargs: observed.append(
-                (case.tokens, case.buffer.sync, case.combine_urma)))
+                (case.tokens, case.buffer.sync, case.combine_urma, case.buffer._combine_sentinel)))
         exec(compile(ast.Module(body=[main], type_ignores=[]), 'test_mega_moe.py', 'exec'), scope)
         args = SimpleNamespace(
-            num_processes=8, low_latency=True, combine_policy='auto', profile_timer=False, timer_dir=None,
+            num_processes=8, low_latency=True, combine_policy='auto', combine_sentinel='auto',
+            profile_timer=False, timer_dir=None,
             clock_align=False, skip_baseline=True, routing='uniform', rms_norm=False, rms_eps=None,
             out_dtype='bf16', skip_correctness=True, skip_prof=False, samples_dir=None,
             skip_baseline_timing=True, measure_timer=False,
@@ -79,11 +82,11 @@ class FlashCombinePolicyTests(unittest.TestCase):
         scope['torch'].bf16 = object()
         with redirect_stdout(StringIO()):
             scope['test'](0, args)
-        self.assertEqual(roots, [(None, 256), ('v5', 1024)])
+        self.assertEqual(roots, [(None, True, 128), (None, False, 256), ('v5', False, 1024)])
         hosts = tuple(rank // 8 for rank in range(64))
         self.assertEqual(prepared, [(None, hosts), ('v5', hosts)])
-        self.assertEqual(observed, [(32, None, False), (64, None, False), (128, None, False),
-                                    (256, None, True), (512, 'v5', True), (1024, 'v5', True)])
+        self.assertEqual(observed, [(32, None, False, True), (64, None, False, True), (128, None, False, True),
+                                    (256, None, True, False), (512, 'v5', True, False), (1024, 'v5', True, False)])
 
     def test_default_is_limited_to_the_supported_shape(self):
         flash = dict(ep=64, local_ranks=8, hidden=5120, intermediate_hidden=2304,
@@ -91,12 +94,20 @@ class FlashCombinePolicyTests(unittest.TestCase):
         select = policy.select_pod_union_flash_policy
         self.assertEqual(select(1024, **flash).backend, 'v5')
         self.assertEqual(select(1024, **flash, force_mte=True).backend, 'mte')
+        for bs in (1, 16, 32, 64, 127, 128):
+            with self.subTest(bs=bs):
+                self.assertTrue(select(bs, **(flash | {'low_latency': True})).combine_sentinel)
+        self.assertFalse(select(256, **(flash | {'low_latency': True})).combine_sentinel)
+        self.assertFalse(select(128, **(flash | {'low_latency': True, 'rms_norm': True})).combine_sentinel)
+        self.assertFalse(select(128, **(flash | {'low_latency': True}), force_mte=True).combine_sentinel)
         for changes in ({'ep': 32}, {'local_ranks': 4}, {'hidden': 7168}, {'shared': 0}, {'low_latency': False}):
             with self.subTest(changes=changes):
                 self.assertEqual(select(1024, **(flash | changes)).backend, 'mte')
-        for bs in (0, 192, 768, 4096):
+                self.assertFalse(select(128, **(flash | changes)).combine_sentinel)
+        for bs in (0, 129, 192, 768, 4096):
             with self.subTest(bs=bs):
                 self.assertEqual(select(bs, **flash).backend, 'mte')
+                self.assertFalse(select(bs, **(flash | {'low_latency': True})).combine_sentinel)
 
 
 if __name__ == '__main__':
