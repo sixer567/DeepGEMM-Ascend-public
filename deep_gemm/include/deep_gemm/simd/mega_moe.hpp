@@ -252,4 +252,215 @@ __simd_vf__ inline void vf_rms_norm(__ubuf__ rmsnorm_type* row, __ubuf__ rmsnorm
     }
 }
 
+// Fill a 256B-aligned UB uint32_t buffer with a scalar value.
+template <uint32_t kNumU32s>
+__simd_vf__ inline void vf_fill_u32(__ubuf__ uint32_t* dst, uint32_t value) {
+    constexpr uint32_t kElemsPerVec = sizeof(vector_uint32_t) / sizeof(uint32_t);
+    static_assert(kNumU32s % kElemsPerVec == 0);
+    const auto mask_b32 = asc_create_mask_b32(PAT_ALL);
+    vector_uint32_t v;
+    asc_duplicate_scalar(v, value);
+    #pragma unroll
+    for (uint32_t i = 0; i < kNumU32s; i += kElemsPerVec)
+        asc_storealign(dst + i, v, mask_b32);
+}
+
+// Check whether any trailing kMarkU32s sentinel mark in each kStrideU32s block across num_rows contiguous
+// 256B-aligned rows matches sentinel_u32. Stores per-row counts in out_sentinel_counts[0..num_rows-1],
+// and when kWriteSummary is true, stores the combined summary count in out_sentinel_counts[num_rows].
+template <uint32_t kRowU32s, uint32_t kStrideU32s, uint32_t kMarkU32s, bool kWriteSummary = false>
+__simd_vf__ inline void vf_check_sentinel_rows(__ubuf__ uint32_t* rows, uint32_t num_rows,
+                                               __ubuf__ uint32_t* out_sentinel_counts,
+                                               uint32_t sentinel_u32) {
+    constexpr uint32_t kElemsPerVec = sizeof(vector_uint32_t) / sizeof(uint32_t);
+    constexpr uint32_t kNumBlocks = kRowU32s / kStrideU32s;
+    constexpr uint32_t kMarkVecOffsetU32s = kStrideU32s - kElemsPerVec;
+    static_assert(kRowU32s % kStrideU32s == 0 and kStrideU32s >= kElemsPerVec and kStrideU32s % kElemsPerVec == 0);
+    static_assert(kMarkU32s > 0 and kMarkU32s <= kElemsPerVec and kNumBlocks % 2 == 0);
+    const auto mask_b32 = asc_create_mask_b32(PAT_ALL);
+    vector_int32_t lanes;
+    vector_bool tail_mask;
+    asc_arange(lanes, 0);
+    asc_ge_scalar(tail_mask, reinterpret_cast<vector_uint32_t&>(lanes), kElemsPerVec - kMarkU32s, mask_b32);
+    vector_uint32_t ones, total_hits;
+    asc_duplicate_scalar(ones, uint32_t{1});
+    if constexpr (kWriteSummary)
+        asc_duplicate_scalar(total_hits, uint32_t{0});
+    auto ptr = rows + kMarkVecOffsetU32s;
+    for (uint32_t r = 0; r < num_rows; ++ r) {
+        vector_uint32_t hits0, hits1;
+        asc_duplicate_scalar(hits0, uint32_t{0});
+        asc_duplicate_scalar(hits1, uint32_t{0});
+        if constexpr (kNumBlocks % 4 == 0) {
+            vector_uint32_t hits2, hits3;
+            asc_duplicate_scalar(hits2, uint32_t{0});
+            asc_duplicate_scalar(hits3, uint32_t{0});
+            #pragma unroll
+            for (uint32_t b = 0; b < kNumBlocks; b += 4) {
+                vector_uint32_t v0, v1, v2, v3;
+                vector_bool eq0, eq1, eq2, eq3;
+                asc_loadalign_postupdate(v0, ptr, kStrideU32s);
+                asc_loadalign_postupdate(v1, ptr, kStrideU32s);
+                asc_loadalign_postupdate(v2, ptr, kStrideU32s);
+                asc_loadalign_postupdate(v3, ptr, kStrideU32s);
+                asc_eq_scalar(eq0, v0, sentinel_u32, tail_mask);
+                asc_eq_scalar(eq1, v1, sentinel_u32, tail_mask);
+                asc_eq_scalar(eq2, v2, sentinel_u32, tail_mask);
+                asc_eq_scalar(eq3, v3, sentinel_u32, tail_mask);
+                asc_select(hits0, ones, hits0, eq0);
+                asc_select(hits1, ones, hits1, eq1);
+                asc_select(hits2, ones, hits2, eq2);
+                asc_select(hits3, ones, hits3, eq3);
+            }
+            asc_or(hits0, hits0, hits1, tail_mask);
+            asc_or(hits2, hits2, hits3, tail_mask);
+            asc_or(hits0, hits0, hits2, tail_mask);
+        } else {
+            #pragma unroll
+            for (uint32_t b = 0; b < kNumBlocks; b += 2) {
+                vector_uint32_t v0, v1;
+                vector_bool eq0, eq1;
+                asc_loadalign_postupdate(v0, ptr, kStrideU32s);
+                asc_loadalign_postupdate(v1, ptr, kStrideU32s);
+                asc_eq_scalar(eq0, v0, sentinel_u32, tail_mask);
+                asc_eq_scalar(eq1, v1, sentinel_u32, tail_mask);
+                asc_select(hits0, ones, hits0, eq0);
+                asc_select(hits1, ones, hits1, eq1);
+            }
+            asc_or(hits0, hits0, hits1, tail_mask);
+        }
+        if constexpr (kWriteSummary)
+            asc_or(total_hits, total_hits, hits0, tail_mask);
+        asc_reduce_sum(hits0, hits0, tail_mask);
+        asc_storealign_1st(out_sentinel_counts + r, hits0);
+    }
+    if constexpr (kWriteSummary) {
+        asc_reduce_sum(total_hits, total_hits, tail_mask);
+        asc_storealign_1st(out_sentinel_counts + num_rows, total_hits);
+    }
+}
+
+// Fused combine reduce + sentinel verification for contiguous routed rows (plus optional trailing shared row).
+// Stores 0 into *out_sentinel_count iff all trailing kMarkBytes marks in each kStrideBytes block of the
+// num_routed rows are non-sentinel; when 0, output already holds the final reduced row.
+template <uint32_t kHidden, uint32_t kStrideBytes, uint32_t kMarkBytes, bool kHasShared, typename rmsnorm_type>
+__simd_vf__ inline void vf_combine_reduce_sentinel(__ubuf__ bfloat16_t* inputs, __ubuf__ rmsnorm_type* output,
+                                                   uint32_t num_routed, __ubuf__ uint32_t* out_sentinel_count,
+                                                   uint32_t sentinel_u32) {
+    constexpr uint32_t kNumChannelsPerVector = sizeof(vector_bfloat16_t) / sizeof(bfloat16_t);
+    constexpr uint32_t kStrideElems = kStrideBytes / sizeof(bfloat16_t);
+    constexpr uint32_t kStrideVecs = kStrideElems / kNumChannelsPerVector;
+    constexpr uint32_t kElemsPerU32Vec = sizeof(vector_uint32_t) / sizeof(uint32_t);
+    constexpr uint32_t kMarkU32s = kMarkBytes / sizeof(uint32_t);
+    static_assert(kHidden % kStrideElems == 0 and kStrideElems % kNumChannelsPerVector == 0);
+    static_assert(kMarkU32s > 0 and kMarkU32s <= kElemsPerU32Vec);
+    const auto mask_b32 = asc_create_mask_b32(PAT_ALL);
+    vector_bfloat16_t zero_bf16;
+    asc_duplicate_scalar(zero_bf16, static_cast<bfloat16_t>(0.0f));
+    vector_int32_t lanes;
+    vector_bool tail_mask;
+    asc_arange(lanes, 0);
+    asc_ge_scalar(tail_mask, reinterpret_cast<vector_uint32_t&>(lanes), kElemsPerU32Vec - kMarkU32s, mask_b32);
+    vector_uint32_t ones, hits;
+    asc_duplicate_scalar(ones, uint32_t{1});
+    asc_duplicate_scalar(hits, uint32_t{0});
+    auto output_ptr = output;
+    for (uint32_t channel_idx = 0; channel_idx < kHidden; channel_idx += kStrideElems) {
+        #pragma unroll
+        for (uint32_t v = 0; v < kStrideVecs; ++ v) {
+            vector_float sum0, sum1;
+            asc_duplicate_scalar(sum0, 0.0f);
+            asc_duplicate_scalar(sum1, 0.0f);
+            auto input_ptr = inputs + channel_idx + v * kNumChannelsPerVector;
+            for (uint32_t input_idx = 0; input_idx < num_routed; ++ input_idx) {
+                vector_bfloat16_t value;
+                vector_float value0, value1;
+                asc_loadalign_postupdate(value, input_ptr, kHidden);
+                if (v == kStrideVecs - 1) {
+                    vector_bool eq;
+                    asc_eq_scalar(eq, reinterpret_cast<vector_uint32_t&>(value), sentinel_u32, tail_mask);
+                    asc_select(hits, ones, hits, eq);
+                }
+                asc_intlv(reinterpret_cast<vector_bfloat16_t&>(value0), reinterpret_cast<vector_bfloat16_t&>(value1), zero_bf16, value);
+                asc_add(sum0, sum0, value0, mask_b32);
+                asc_add(sum1, sum1, value1, mask_b32);
+            }
+            if constexpr (kHasShared) {
+                vector_bfloat16_t value;
+                vector_float value0, value1;
+                asc_loadalign(value, input_ptr);
+                asc_intlv(reinterpret_cast<vector_bfloat16_t&>(value0), reinterpret_cast<vector_bfloat16_t&>(value1), zero_bf16, value);
+                asc_add(sum0, sum0, value0, mask_b32);
+                asc_add(sum1, sum1, value1, mask_b32);
+            }
+            if constexpr (std::is_same_v<rmsnorm_type, bfloat16_t>) {
+                vector_bfloat16_t output0, output1;
+                asc_float2bfloat16_rn(output0, sum0, mask_b32, ASC_POSITION_EVEN);
+                asc_storealign_pack(reinterpret_cast<__ubuf__ float*>(output_ptr), reinterpret_cast<vector_float&>(output0), mask_b32);
+                output_ptr += kNumChannelsPerVector / 2;
+                asc_float2bfloat16_rn(output1, sum1, mask_b32, ASC_POSITION_EVEN);
+                asc_storealign_pack(reinterpret_cast<__ubuf__ float*>(output_ptr), reinterpret_cast<vector_float&>(output1), mask_b32);
+                output_ptr += kNumChannelsPerVector / 2;
+            } else {
+                asc_storealign_postupdate(output_ptr, sum0, kNumChannelsPerVector / 2, mask_b32);
+                asc_storealign_postupdate(output_ptr, sum1, kNumChannelsPerVector / 2, mask_b32);
+            }
+        }
+    }
+    asc_reduce_sum(hits, hits, tail_mask);
+    asc_storealign_1st(out_sentinel_count, hits);
+}
+
+// Check packed contiguous trailing sentinel marks gathered via strided MTE2.
+// Each of num_routes routes occupies kRouteStrideU32s (256B-aligned) uint32_t elements in marks,
+// containing kNumMarksU32 contiguous mark words. Stores per-route hit counts in out_sentinel_counts[0..num_routes-1].
+template <uint32_t kNumMarksU32, uint32_t kRouteStrideU32s>
+__simd_vf__ inline void vf_check_packed_sentinel_marks(__ubuf__ uint32_t* marks, uint32_t num_routes,
+                                                       __ubuf__ uint32_t* out_sentinel_counts,
+                                                       uint32_t sentinel_u32) {
+    constexpr uint32_t kElemsPerVec = sizeof(vector_uint32_t) / sizeof(uint32_t);
+    constexpr uint32_t kFullVecs = kNumMarksU32 / kElemsPerVec;
+    constexpr uint32_t kTailU32s = kNumMarksU32 % kElemsPerVec;
+    static_assert(kNumMarksU32 > 0 and kRouteStrideU32s % kElemsPerVec == 0);
+    static_assert((kFullVecs + (kTailU32s > 0)) * kElemsPerVec <= kRouteStrideU32s);
+    const auto mask_b32 = asc_create_mask_b32(PAT_ALL);
+    vector_uint32_t ones;
+    asc_duplicate_scalar(ones, uint32_t{1});
+    vector_bool tail_mask;
+    if constexpr (kTailU32s > 0) {
+        vector_int32_t lanes;
+        asc_arange(lanes, 0);
+        asc_lt_scalar(tail_mask, reinterpret_cast<vector_uint32_t&>(lanes), kTailU32s, mask_b32);
+    }
+    for (uint32_t r = 0; r < num_routes; ++ r) {
+        auto ptr = marks + r * kRouteStrideU32s;
+        vector_uint32_t hits;
+        asc_duplicate_scalar(hits, uint32_t{0});
+        if constexpr (kFullVecs > 0) {
+            #pragma unroll
+            for (uint32_t v = 0; v < kFullVecs; ++ v) {
+                vector_uint32_t val;
+                vector_bool eq;
+                asc_loadalign(val, ptr + v * kElemsPerVec);
+                asc_eq_scalar(eq, val, sentinel_u32, mask_b32);
+                asc_select(hits, ones, hits, eq);
+            }
+        }
+        if constexpr (kTailU32s > 0) {
+            vector_uint32_t val, tail_hits;
+            vector_bool eq;
+            asc_duplicate_scalar(tail_hits, uint32_t{0});
+            asc_loadalign(val, ptr + kFullVecs * kElemsPerVec);
+            asc_eq_scalar(eq, val, sentinel_u32, tail_mask);
+            asc_select(tail_hits, ones, tail_hits, eq);
+            asc_or(hits, hits, tail_hits, tail_mask);
+        }
+        if constexpr (kFullVecs > 0)
+            asc_reduce_sum(hits, hits, mask_b32);
+        else
+            asc_reduce_sum(hits, hits, tail_mask);
+        asc_storealign_1st(out_sentinel_counts + r, hits);
+    }
+}
+
 } // namespace deep_gemm::mega_moe

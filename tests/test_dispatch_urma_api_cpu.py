@@ -47,11 +47,15 @@ class DispatchUrmaApiTest(unittest.TestCase):
 
     def test_default_and_explicit_mode_forward_to_native(self):
         self.make_buffer()
-        self.assertIs(self.native.get_symm_buffer_size_for_mega_moe.call_args.args[-1], False)
+        self.assertEqual(self.native.get_symm_buffer_size_for_mega_moe.call_args.args[-3:], (0, False, False))
         self.assertIs(self.native.SymmBuffer.call_args.args[-1], False)
         self.make_buffer(dispatch_urma_write=True)
-        self.assertEqual(self.native.get_symm_buffer_size_for_mega_moe.call_args.args[-2:], (0, True))
+        self.assertEqual(self.native.get_symm_buffer_size_for_mega_moe.call_args.args[-3:], (0, True, False))
         self.assertIs(self.native.SymmBuffer.call_args.args[-1], True)
+
+    def test_sentinel_uses_its_own_native_argument(self):
+        self.make_buffer(combine_sentinel=True)
+        self.assertEqual(self.native.get_symm_buffer_size_for_mega_moe.call_args.args[-3:], (0, False, True))
 
     def test_views_inherit_owner_and_reject_conflicting_mode(self):
         base = self.make_buffer(dispatch_urma_write=True)

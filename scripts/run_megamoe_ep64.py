@@ -135,6 +135,8 @@ def launch(args, output, code):
                     test += ['--dispatch-phase-dir', str(stage / 'phase-trace')]
             if args.urma_ports != 'auto':
                 test += ['--urma-ports', args.urma_ports]
+            if args.combine_sentinel != 'auto' and os.environ.get('MEGAMOE_EP64_RESTRICTED_SSH') != '1':
+                test += ['--combine-sentinel', args.combine_sentinel]
             if os.environ.get('MEGAMOE_EP64_RESTRICTED_SSH') != '1':
                 test += ['--clock-align', str(args.clock_align), '--clock-align-lead-us', str(args.clock_align_lead_us),
                          '--align-mode', args.align_mode, '--op-mode', args.op_mode]
@@ -424,6 +426,8 @@ def main():
                         help='auto按EP64/BS选后端（默认）；mte固定MTE；urma-v0选择无POD的URMA，要求EP8/16/32/64、LL=1')
     parser.add_argument('--urma-ports', choices=('auto', '6', '6+2'), default='auto',
                         help='auto保持原策略（默认）；6仅用6口；6+2按3:1分配6口和2口，需urma-v0')
+    parser.add_argument('--combine-sentinel', choices=('auto', '0', '1'), default='auto',
+                        help='use barrier-free sentinel polling for LL Combine (auto: BS<=128 MTE on, URMA off)')
     parser.add_argument('--repo', default=str(Path(__file__).resolve().parents[1]), help='same absolute checkout path on every node')
     parser.add_argument('--env-file', help='absolute shell environment file available on every node')
     parser.add_argument('--python', default='python3', help='worker interpreter after environment setup')
