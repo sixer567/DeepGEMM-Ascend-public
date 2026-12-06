@@ -110,8 +110,9 @@ constexpr PipeEvent<PIPE_V, PIPE_S> kFlagSumDone{1};
 // Both AIVs notify AIC when their local workspace reads have retired
 constexpr uint32_t kCleanupReadyID = 4;
 
-template <const auto& kConfig>
+template <const auto& kWorkspace>
 __aicore__ constexpr uint32_t data_as_flag_scratch_bytes() {
+    constexpr auto& kConfig = kWorkspace.config;
     if constexpr (not kConfig.combine_data_as_flag)
         return 0;
     constexpr uint32_t kFlagBytes = kConfig.get_data_as_flag_blocks() * layout::kDataAsFlagFlagBytes;
@@ -157,7 +158,7 @@ __aicore__ constexpr auto make_reduce_buffer(uint32_t addr = 0, uint32_t end_add
 template <const auto& kWorkspace, typename rmsnorm_type>
 __aicore__ constexpr uint32_t final_reduce_stages() {
     constexpr uint32_t kEnd = UBSizeBytes - (kWorkspace.config.combine_data_as_flag ?
-        data_as_flag_scratch_bytes<kWorkspace.config>() : kDataBlockBytes);
+        data_as_flag_scratch_bytes<kWorkspace>() : kDataBlockBytes);
     constexpr uint32_t kFit = kEnd / make_reduce_buffer<kWorkspace, false, rmsnorm_type, true>(0, kEnd).size_per_stage();
     return kFit < kMaxReduceStages ? kFit : kMaxReduceStages;
 }
@@ -439,7 +440,7 @@ __aicore__ __forceinline__ void combine_reduce(__gm__ uint8_t* buffer, __gm__ rm
         wait<PIPE_V, PIPE_MTE2>(kEarlyReduceReadsDone);
     }
 
-    constexpr uint32_t kFlagScratchBytes = data_as_flag_scratch_bytes<kConfig>();
+    constexpr uint32_t kFlagScratchBytes = data_as_flag_scratch_bytes<kWorkspace>();
     constexpr uint32_t kEnd = UBSizeBytes - (kConfig.combine_data_as_flag ? kFlagScratchBytes : (kLowLatency and not kRMSNorm ? kDataBlockBytes : 0));
     constexpr auto ub_reduce_inputs = make_reduce_buffer<kWorkspace, kRMSNorm, rmsnorm_type, true>(0, kEnd);
     static_assert(ub_reduce_inputs.shape_n > 0, "Combine UB overflow");
@@ -957,7 +958,7 @@ __aicore__ inline void aiv1_epilogue_comm(__gm__ uint8_t* buffer, __gm__ rmsnorm
     constexpr ub_ptr<uint32_t> ub_progress_delta(1, kNumUBAlignmentBytes / sizeof(uint32_t), aligned(ub_offsets.offset(1), kNumUBAlignmentBytes));
     constexpr ub_ptr<bfloat16_t> ub_push_token(1, kConfig.get_combine_row_bf16_elems(), ub_progress_delta.offset(1));
     constexpr ub_ptr<uint64_t> ub_ready_sentinel(1, kDataBlockBytes / sizeof(uint64_t),
-        UBSizeBytes - (kConfig.combine_data_as_flag ? data_as_flag_scratch_bytes<kConfig>() : (kLowLatency ? kDataBlockBytes : 0)));
+        UBSizeBytes - (kConfig.combine_data_as_flag ? data_as_flag_scratch_bytes<kWorkspace>() : (kLowLatency ? kDataBlockBytes : 0)));
     static_assert(ub_push_token.offset(kNumPushStagesWithEarlyReduce) <= ub_ready_sentinel.addr, "AIV1 push UB overflow");
     constexpr auto ub_reduce_inputs = make_reduce_buffer<kWorkspace, kRMSNorm, rmsnorm_type>(ub_push_token.offset(kNumPushStagesWithEarlyReduce));
     if constexpr (not kLowLatency and kRMSNorm)
