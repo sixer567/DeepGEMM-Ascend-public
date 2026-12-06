@@ -24,6 +24,12 @@ using deep_gemm::layout::SymBuffer;
 // Align major GM buffer regions to 512 bytes; L2 sectors are 128 bytes
 constexpr uint64_t kNumBufferAlignmentBytes = 512;
 
+// Data-as-flag block layout: (512B - 32B) payload + 32B trailing epoch flag per 512B block
+constexpr uint32_t kDataAsFlagBlockBytes = kNumBufferAlignmentBytes;
+constexpr uint32_t kDataAsFlagFlagBytes = kDataBlockBytes;
+constexpr uint32_t kDataAsFlagPayloadBytes = kDataAsFlagBlockBytes - kDataAsFlagFlagBytes;
+constexpr uint32_t kDataAsFlagFlagFloats = kDataAsFlagFlagBytes / sizeof(float);
+
 // SIMT threads per metadata VF
 constexpr uint32_t kNumDispatchThreads = 512;
 
@@ -90,6 +96,7 @@ struct Config {
     uint32_t hidden;
     uint32_t intermediate_hidden;
     PodUnionSync pod_union_sync = PodUnionSync::kOff;
+    bool combine_data_as_flag = false;
 
     const bool pod_union_phases = pod_union_sync == PodUnionSync::kV2 or pod_union_sync == PodUnionSync::kV3;
     const bool pod_union_fixed_m = pod_union_sync == PodUnionSync::kV4 or pod_union_sync == PodUnionSync::kV5;
@@ -113,6 +120,23 @@ struct Config {
     const uint64_t src_m_end_gm_stride = aligned(src_m_end_ub_stride, kL2SectorBytes / sizeof(uint32_t));
 
     constexpr __aicore__ uint32_t get_pod_union_group_ranks() const { return num_ranks / 2; }
+
+    constexpr __aicore__ uint32_t get_data_as_flag_blocks() const {
+        return ceil_div(hidden * static_cast<uint32_t>(sizeof(uint16_t)), kDataAsFlagPayloadBytes);
+    }
+    constexpr __aicore__ uint32_t get_data_as_flag_full_blocks() const {
+        return (hidden * static_cast<uint32_t>(sizeof(uint16_t))) / kDataAsFlagPayloadBytes;
+    }
+    constexpr __aicore__ uint32_t get_data_as_flag_tail_bytes() const {
+        return (hidden * static_cast<uint32_t>(sizeof(uint16_t))) % kDataAsFlagPayloadBytes;
+    }
+    constexpr __aicore__ uint32_t get_combine_row_bytes() const {
+        return combine_data_as_flag ? get_data_as_flag_blocks() * kDataAsFlagBlockBytes
+                                    : hidden * static_cast<uint32_t>(sizeof(uint16_t));
+    }
+    constexpr __aicore__ uint32_t get_combine_row_bf16_elems() const {
+        return get_combine_row_bytes() / static_cast<uint32_t>(sizeof(uint16_t));
+    }
 
     // N-block counts used by all three pipelines
     constexpr __aicore__ uint32_t get_num_linear1_n_blocks() const { return intermediate_hidden / (BLOCK_N / 2); }
@@ -303,17 +327,24 @@ public:
         // Input SF is token-major; quantized Linear2 SF is K-major within each M-block
         FP8Buffer l2_acts;
         Buffer<bf16_t> output;
+        Buffer<bf16_t> packed_output;
     } routed{
         .l1_acts = {next_offset, config.num_ring_rows, config.hidden},
         .topk_weights = {next_offset, config.num_full_pool_rows, kNumBufferAlignmentBytes},
         .src_metadata = {next_offset, config.num_full_pool_rows, kNumBufferAlignmentBytes},
         .l2_acts = {next_offset, config.num_ring_rows, config.intermediate_hidden},
         .output = {next_offset, config.num_ring_rows * config.hidden, kNumBufferAlignmentBytes},
+        .packed_output = {next_offset,
+            config.combine_data_as_flag ? config.num_ring_rows * config.get_combine_row_bf16_elems() : 0,
+            kNumBufferAlignmentBytes},
     };
 
-    // One BF16 slot per route, plus one combined shared slot
+    // One BF16 (or data-as-flag packed) slot per routed top-k, plus a dedicated contiguous shared slot
     Buffer<bf16_t> combine_input{
-        next_offset, static_cast<uint64_t>(config.num_topk + (config.num_shared_experts > 0)) * config.num_max_tokens_per_rank * config.hidden,
+        next_offset, static_cast<uint64_t>(config.num_topk) * config.num_max_tokens_per_rank * config.get_combine_row_bf16_elems(),
+        kNumBufferAlignmentBytes};
+    Buffer<bf16_t> shared_combine_output{
+        next_offset, config.num_shared_experts > 0 ? static_cast<uint64_t>(config.num_max_tokens_per_rank) * config.hidden : 0,
         kNumBufferAlignmentBytes};
 
     // Shared Linear2 inputs; Linear1 reads original tokens

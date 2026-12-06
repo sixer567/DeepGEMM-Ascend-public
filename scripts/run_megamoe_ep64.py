@@ -117,6 +117,8 @@ def launch(args, output, code):
                     '--num-tokens', *map(str, args.num_tokens)]
             if args.combine_policy != 'auto':
                 test += ['--combine-policy', args.combine_policy]
+            if args.combine_data_as_flag:
+                test += ['--combine-data-as-flag', '1']
             if os.environ.get('MEGAMOE_EP64_RESTRICTED_SSH') != '1':
                 test += ['--clock-align', str(args.clock_align), '--clock-align-lead-us', str(args.clock_align_lead_us)]
             if args.measure_timer:
@@ -285,6 +287,8 @@ def main():
     parser.add_argument('--routing', choices=['balanced', 'uniform', 'skew'], default='balanced')
     parser.add_argument('--combine-policy', choices=('auto', 'mte'), default='auto',
                         help='select the EP64 Flash Combine backend automatically, or force MTE')
+    parser.add_argument('--combine-data-as-flag', type=int, choices=(0, 1), default=0,
+                        help='use per-512B epoch data-as-flag combine polling (requires --LL 1)')
     parser.add_argument('--repo', default=str(Path(__file__).resolve().parents[1]), help='same absolute checkout path on every node')
     parser.add_argument('--env-file', help='absolute shell environment file available on every node')
     parser.add_argument('--python', default='python3', help='worker interpreter after environment setup')
@@ -310,6 +314,8 @@ def main():
             parser.error(f'This restricted EP64 snapshot runs LL=1, clock-align={default_clock}, '
                          'lead=200000 us, without --measure-timer. Select the matching clock-on/off checkout.')
         print(f'Restricted EP64 test snapshot: clock-align={default_clock}, lead=200000 us', flush=True)
+    if args.combine_data_as_flag and not args.low_latency:
+        parser.error('--combine-data-as-flag=1 requires --LL 1')
     if (len(set(args.hosts)) != len(args.hosts) or args.num_processes < 1 or args.timeout <= 0 or
             not 0 < args.port < 65536 or any(bs <= 0 or (args.low_latency and bs > 4096) for bs in args.num_tokens) or
             384 % (len(args.hosts) * args.num_processes) or not Path(args.repo).is_absolute()):

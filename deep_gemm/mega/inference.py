@@ -37,7 +37,8 @@ class SymmBuffer:
                  activation: str = 'swiglu',
                  base: 'SymmBuffer | None' = None,
                  *, union_port_ids: Sequence[int] | None = None,
-                 union_sync: Literal['v2', 'v3', 'v4', 'v5'] | None = None):
+                 union_sync: Literal['v2', 'v3', 'v4', 'v5'] | None = None,
+                 combine_data_as_flag: bool | None = None):
         assert mma_type == 'fp8xfp4', 'Ascend MegaMoE currently supports only fp8xfp4'
         assert activation == 'swiglu', 'Ascend MegaMoE currently supports only swiglu'
         self.group = group
@@ -54,13 +55,17 @@ class SymmBuffer:
         if union_sync not in (None, 'v2', 'v3', 'v4', 'v5'):
             raise ValueError("union_sync must be 'v2', 'v3', 'v4' or 'v5'")
         sync_mode = {None: 0, 'v2': 2, 'v3': 3, 'v4': 4, 'v5': 5}[union_sync]
+        data_as_flag = False if combine_data_as_flag is None else bool(combine_data_as_flag)
         if base is not None:
             if port_ids is not None and port_ids != base._union_port_ids:
                 raise ValueError('POD Union port mapping must match the base buffer')
             if sync_mode and sync_mode != base._union_sync_mode:
                 raise ValueError('POD Union sync mode must match the base buffer')
+            if combine_data_as_flag is not None and data_as_flag != base._combine_data_as_flag:
+                raise ValueError('combine_data_as_flag must match the base buffer')
             port_ids = base._union_port_ids
             sync_mode = base._union_sync_mode
+            data_as_flag = base._combine_data_as_flag
         elif port_ids is not None and union_sync is None:
             sync_mode = 3
         if port_ids is None and sync_mode:
@@ -73,10 +78,12 @@ class SymmBuffer:
                 raise ValueError('POD Union phases require EP32 or EP64 with distinct consecutive blocks of eight ranks per port')
         self._union_port_ids = port_ids
         self._union_sync_mode = sync_mode
+        self._combine_data_as_flag = data_as_flag
 
         num_bytes, slice_input_buffers = _C.get_symm_buffer_size_for_mega_moe(
             group.size(), num_experts, num_max_tokens_per_rank, num_topk,
-            hidden, intermediate_hidden, mma_type, activation, num_shared_experts, sync_mode)
+            hidden, intermediate_hidden, mma_type, activation, num_shared_experts, sync_mode,
+            data_as_flag)
         if base is None:
             rank_idx = group.rank()
             self.handle = _C.SymmBuffer(rank_idx, group.size(),
@@ -218,7 +225,8 @@ def fp8_fp4_mega_moe(y: torch.Tensor,
                      low_latency: bool | None = None,
                      timer: torch.Tensor | None = None,
                      combine_urma: bool = False,
-                     before_launch=None) -> None:
+                     before_launch=None,
+                     combine_data_as_flag: bool | None = None) -> None:
     """Combine into BF16/FP32 y, optionally applying FP32 RMSNorm with matching rms_weight.
 
     If `low_latency` is specified, all ranks in the group must pass the same value;
@@ -232,6 +240,9 @@ def fp8_fp4_mega_moe(y: torch.Tensor,
     launch, allowing a caller to enqueue clock alignment on the current stream.
     """
     assert sym_buffer.buffer is not None and sym_buffer.handle is not None
+    data_as_flag = sym_buffer._combine_data_as_flag if combine_data_as_flag is None else bool(combine_data_as_flag)
+    if data_as_flag != sym_buffer._combine_data_as_flag:
+        raise ValueError('combine_data_as_flag must match the SymmBuffer layout')
     _C.fp8_fp4_mega_moe(
         y,
         l1_weights, l2_weights,
@@ -245,5 +256,6 @@ def fp8_fp4_mega_moe(y: torch.Tensor,
         recipe,
         activation, activation_clamp,
         fast_math,
-        rms_weight, rms_eps, low_latency, timer, combine_urma, sym_buffer._union_sync_mode, before_launch
+        rms_weight, rms_eps, low_latency, timer, combine_urma, sym_buffer._union_sync_mode, before_launch,
+        data_as_flag
     )

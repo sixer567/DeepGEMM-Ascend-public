@@ -252,4 +252,36 @@ __simd_vf__ inline void vf_rms_norm(__ubuf__ rmsnorm_type* row, __ubuf__ rmsnorm
     }
 }
 
+// Fill a 256B-aligned UB float buffer with a scalar value (num_floats must be a multiple of 64).
+__simd_vf__ inline void vf_fill_float(__ubuf__ float* dst, float value, uint32_t num_floats) {
+    constexpr uint32_t kElemsPerVec = sizeof(vector_float) / sizeof(float);
+    const auto mask_b32 = asc_create_mask_b32(PAT_ALL);
+    vector_float v;
+    asc_duplicate_scalar(v, value, mask_b32);
+    auto ptr = dst;
+    for (uint32_t i = 0; i < num_floats; i += kElemsPerVec)
+        asc_storealign_postupdate(ptr, v, kElemsPerVec, mask_b32);
+}
+
+// ReduceSum all trailing 32B epoch flags (kNumFlagBlocks * 8 floats) into sum_out[0].
+// Caller guarantees flags buffer has ceil_div(kNumFlagBlocks * 8, 64) * 64 floats with zeroed tail padding.
+template <uint32_t kNumFlagBlocks>
+__simd_vf__ inline void vf_reduce_sum_flags(__ubuf__ float* flags, __ubuf__ float* sum_out) {
+    constexpr uint32_t kElemsPerVec = sizeof(vector_float) / sizeof(float);
+    constexpr uint32_t kNumFlagFloats = kNumFlagBlocks * layout::kDataAsFlagFlagFloats;
+    constexpr uint32_t kNumVecs = layout::ceil_div(kNumFlagFloats, kElemsPerVec);
+    const auto mask_b32 = asc_create_mask_b32(PAT_ALL);
+    vector_float acc;
+    auto ptr = flags;
+    asc_loadalign_postupdate(acc, ptr, kElemsPerVec);
+    #pragma unroll
+    for (uint32_t i = 1; i < kNumVecs; ++ i) {
+        vector_float v;
+        asc_loadalign_postupdate(v, ptr, kElemsPerVec);
+        asc_add(acc, acc, v, mask_b32);
+    }
+    asc_reduce_sum(acc, acc, mask_b32);
+    asc_storealign(sum_out, acc, mask_b32);
+}
+
 } // namespace deep_gemm::mega_moe
