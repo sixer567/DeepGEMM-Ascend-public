@@ -548,7 +548,7 @@ if __name__ == '__main__':
                         help='default: low-latency path; use auto or 0 for other paths')
     parser.add_argument('--combine-policy', choices=('auto', 'mte'), default='auto',
                         help='select the EP64 Flash Combine backend automatically, or force MTE')
-    parser.add_argument('--combine-data-as-flag', type=int, choices=(0, 1), default=0,
+    parser.add_argument('--combine-data-as-flag', type=int, choices=(0, 1), default=1,
                         help='use per-512B epoch data-as-flag combine polling (requires --low-latency=1)')
     parser.add_argument('--num-correctness-tests', type=int, default=10, help='repeated runs across two inputs; 0 skips correctness')
     parser.add_argument('--skip-correctness', action='store_true')

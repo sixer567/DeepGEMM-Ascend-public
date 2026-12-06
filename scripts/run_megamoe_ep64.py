@@ -117,7 +117,7 @@ def launch(args, output, code):
                     '--num-tokens', *map(str, args.num_tokens)]
             if args.combine_policy != 'auto':
                 test += ['--combine-policy', args.combine_policy]
-            if args.combine_data_as_flag:
+            if args.combine_data_as_flag and os.environ.get('MEGAMOE_EP64_RESTRICTED_SSH') != '1':
                 test += ['--combine-data-as-flag', '1']
             if os.environ.get('MEGAMOE_EP64_RESTRICTED_SSH') != '1':
                 test += ['--clock-align', str(args.clock_align), '--clock-align-lead-us', str(args.clock_align_lead_us)]
@@ -287,7 +287,7 @@ def main():
     parser.add_argument('--routing', choices=['balanced', 'uniform', 'skew'], default='balanced')
     parser.add_argument('--combine-policy', choices=('auto', 'mte'), default='auto',
                         help='select the EP64 Flash Combine backend automatically, or force MTE')
-    parser.add_argument('--combine-data-as-flag', type=int, choices=(0, 1), default=0,
+    parser.add_argument('--combine-data-as-flag', type=int, choices=(0, 1), default=1,
                         help='use per-512B epoch data-as-flag combine polling (requires --LL 1)')
     parser.add_argument('--repo', default=str(Path(__file__).resolve().parents[1]), help='same absolute checkout path on every node')
     parser.add_argument('--env-file', help='absolute shell environment file available on every node')
