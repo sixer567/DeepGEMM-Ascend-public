@@ -111,12 +111,24 @@ constexpr PipeEvent<PIPE_V, PIPE_S> kFlagSumDone{1};
 constexpr uint32_t kCleanupReadyID = 4;
 
 template <const auto& kWorkspace>
-__aicore__ constexpr uint32_t data_as_flag_scratch_bytes() {
+__aicore__ constexpr uint32_t data_as_flag_row_bytes() {
     constexpr auto& kConfig = kWorkspace.config;
-    if constexpr (not kConfig.combine_data_as_flag)
+    return aligned(kConfig.get_data_as_flag_blocks() * layout::kDataAsFlagFlagBytes,
+                   static_cast<uint32_t>(sizeof(vector_float)));
+}
+
+template <const auto& kWorkspace>
+__aicore__ constexpr uint32_t data_as_flag_max_batch_rows() {
+    constexpr uint32_t kWanted = kMaxReduceStages * kWorkspace.config.num_topk;
+    constexpr uint32_t kMaxSumsPerVec = sizeof(vector_float) / sizeof(float);
+    return kWanted < kMaxSumsPerVec ? kWanted : kMaxSumsPerVec;
+}
+
+template <const auto& kWorkspace>
+__aicore__ constexpr uint32_t data_as_flag_scratch_bytes(uint32_t batch_rows = 1) {
+    if constexpr (not kWorkspace.config.combine_data_as_flag)
         return 0;
-    constexpr uint32_t kFlagBytes = kConfig.get_data_as_flag_blocks() * layout::kDataAsFlagFlagBytes;
-    return aligned(kFlagBytes, static_cast<uint32_t>(sizeof(vector_float))) + static_cast<uint32_t>(sizeof(vector_float));
+    return batch_rows * data_as_flag_row_bytes<kWorkspace>() + static_cast<uint32_t>(sizeof(vector_float));
 }
 
 // CANN 9.2 forwards mode 12 but does not name write-through-share in its C API enum
@@ -158,7 +170,7 @@ __aicore__ constexpr auto make_reduce_buffer(uint32_t addr = 0, uint32_t end_add
 template <const auto& kWorkspace, typename rmsnorm_type>
 __aicore__ constexpr uint32_t final_reduce_stages() {
     constexpr uint32_t kEnd = UBSizeBytes - (kWorkspace.config.combine_data_as_flag ?
-        data_as_flag_scratch_bytes<kWorkspace>() : kDataBlockBytes);
+        data_as_flag_scratch_bytes<kWorkspace>(data_as_flag_max_batch_rows<kWorkspace>()) : kDataBlockBytes);
     constexpr uint32_t kFit = kEnd / make_reduce_buffer<kWorkspace, false, rmsnorm_type, true>(0, kEnd).size_per_stage();
     return kFit < kMaxReduceStages ? kFit : kMaxReduceStages;
 }
@@ -245,7 +257,7 @@ __aicore__ inline bool advance_combine_reduce(__gm__ uint8_t* buffer, __gm__ rms
                 layout::kDataAsFlagBlockBytes, layout::kDataAsFlagFlagBytes);
             notify<PIPE_MTE2, PIPE_V>(kFlagLoadFull);
             wait<PIPE_MTE2, PIPE_V>(kFlagLoadFull);
-            vf_reduce_sum_flags<kBlocks>(ub_flag_buf, ub_flag_sum);
+            vf_reduce_sum_flags_batch<kBlocks>(ub_flag_buf, ub_flag_sum, 1);
             notify<PIPE_V, PIPE_S>(kFlagSumDone);
             wait<PIPE_V, PIPE_S>(kFlagSumDone);
             const float expected_sum = state.flag_value * static_cast<float>(kBlocks * layout::kDataAsFlagFlagFloats);
@@ -319,6 +331,85 @@ __aicore__ inline bool advance_combine_reduce(__gm__ uint8_t* buffer, __gm__ rms
         static_assert(kNumInputs < 32, "Preload bitmask requires fewer than 32 inputs");
         for (bool emitted = true; emitted and state.num_remaining_tokens > 0;) {
             emitted = false;
+            if constexpr (kConfig.combine_data_as_flag) {
+                constexpr uint32_t kBlocks = kConfig.get_data_as_flag_blocks();
+                constexpr uint32_t kRowElems = kConfig.get_combine_row_bf16_elems();
+                constexpr uint32_t kFlagRowBytes = data_as_flag_row_bytes<kWorkspace>();
+                constexpr uint32_t kMaxBatch = kPreloadStages * kConfig.num_topk;
+                static_assert(kMaxBatch <= data_as_flag_max_batch_rows<kWorkspace>());
+                uint8_t check_slot[kMaxBatch];
+                uint8_t check_input[kMaxBatch];
+                uint32_t num_checks = 0;
+
+                #pragma unroll
+                for (uint32_t s = 0; s < kPreloadStages; ++ s) {
+                    auto& slot = slots[s];
+                    if (slot.tok == ~0u and state.token_idx < num_tokens) {
+                        wait<PIPE_MTE3, PIPE_MTE2>(kReduceEmpty, s);
+                        uint32_t valid = uint32_t{kHasSharedExperts} << kConfig.num_topk;
+                        for (uint32_t i = 0; i < kConfig.num_topk; ++ i)
+                            if ((slot.meta[i] = asc_load_dev(kWorkspace.token_dst_metadata.get_ptr(buffer, state.token_idx * kConfig.num_topk + i))) != ~uint32_t{0})
+                                valid |= 1u << i;
+                        slot.tok = state.token_idx, slot.valid = valid, slot.pending = valid;
+                        state.token_idx += kNumAIVs;
+                    }
+                    if (slot.tok == ~0u)
+                        continue;
+                    if constexpr (kHasSharedExperts) {
+                        if ((slot.pending & (1u << kConfig.num_topk)) and state.shared_output_ready) {
+                            load_combine_input(
+                                ub_reduce_inputs[s].ptr() + static_cast<uint32_t>(asc_popc(slot.valid & ((1u << kConfig.num_topk) - 1u))) * kConfig.hidden,
+                                kConfig.num_topk, slot.tok, 0, kConfig.hidden, asc_load_l2_cache_mode::NOTALLOC_DROP);
+                            slot.pending &= ~(1u << kConfig.num_topk);
+                        }
+                    }
+                    for (uint32_t i = 0; i < kConfig.num_topk; ++ i) {
+                        if (slot.pending & (1u << i)) {
+                            const auto row_ptr = reinterpret_cast<__gm__ uint8_t*>(
+                                combine_input + kConfig.get_combine_m_idx(i, slot.tok) * kRowElems);
+                            asc_copy_gm2ub_align(
+                                reinterpret_cast<__ubuf__ uint8_t*>(ub_flag_buf) + num_checks * kFlagRowBytes,
+                                row_ptr + layout::kDataAsFlagPayloadBytes,
+                                kBlocks, layout::kDataAsFlagFlagBytes,
+                                0, 0, false, asc_load_l2_cache_mode::NOTALLOC_DROP,
+                                layout::kDataAsFlagBlockBytes, layout::kDataAsFlagFlagBytes);
+                            check_slot[num_checks] = static_cast<uint8_t>(s);
+                            check_input[num_checks] = static_cast<uint8_t>(i);
+                            ++ num_checks;
+                        }
+                    }
+                }
+                if (num_checks > 0) {
+                    notify<PIPE_MTE2, PIPE_V>(kFlagLoadFull);
+                    wait<PIPE_MTE2, PIPE_V>(kFlagLoadFull);
+                    vf_reduce_sum_flags_batch<kBlocks>(ub_flag_buf, ub_flag_sum, num_checks);
+                    notify<PIPE_V, PIPE_S>(kFlagSumDone);
+                    wait<PIPE_V, PIPE_S>(kFlagSumDone);
+                    const float expected_sum = state.flag_value * static_cast<float>(kBlocks * layout::kDataAsFlagFlagFloats);
+                    const auto sum_ptr = reinterpret_cast<__ubuf__ volatile float*>(ub_flag_sum);
+                    for (uint32_t c = 0; c < num_checks; ++ c) {
+                        const uint32_t s = check_slot[c], i = check_input[c];
+                        auto& slot = slots[s];
+                        if (sum_ptr[c] == expected_sum) {
+                            load_combine_input(
+                                ub_reduce_inputs[s].ptr() + static_cast<uint32_t>(asc_popc(slot.valid & ((1u << i) - 1u))) * kConfig.hidden,
+                                i, slot.tok, 0, kConfig.hidden, asc_load_l2_cache_mode::NOTALLOC_DROP);
+                            slot.pending &= ~(1u << i);
+                        } else {
+                            state.blocking_rank_idx = slot.meta[i] >> 24;
+                        }
+                    }
+                }
+                #pragma unroll
+                for (uint32_t s = 0; s < kPreloadStages; ++ s) {
+                    auto& slot = slots[s];
+                    if (slot.tok != ~0u and slot.pending == 0) {
+                        emit_chunk(s, slot.tok, 0, static_cast<uint32_t>(asc_popc(slot.valid)), kConfig.hidden);
+                        slot.tok = ~0u, -- state.num_remaining_tokens, emitted = true;
+                    }
+                }
+                continue;
+            }
             #pragma unroll
             for (uint32_t s = 0; s < kPreloadStages; ++ s) {
                 auto& slot = slots[s];
@@ -440,7 +531,8 @@ __aicore__ __forceinline__ void combine_reduce(__gm__ uint8_t* buffer, __gm__ rm
         wait<PIPE_V, PIPE_MTE2>(kEarlyReduceReadsDone);
     }
 
-    constexpr uint32_t kFlagScratchBytes = data_as_flag_scratch_bytes<kWorkspace>();
+    constexpr uint32_t kFlagBatchRows = kRMSNorm ? 1u : data_as_flag_max_batch_rows<kWorkspace>();
+    constexpr uint32_t kFlagScratchBytes = data_as_flag_scratch_bytes<kWorkspace>(kFlagBatchRows);
     constexpr uint32_t kEnd = UBSizeBytes - (kConfig.combine_data_as_flag ? kFlagScratchBytes : (kLowLatency and not kRMSNorm ? kDataBlockBytes : 0));
     constexpr auto ub_reduce_inputs = make_reduce_buffer<kWorkspace, kRMSNorm, rmsnorm_type, true>(0, kEnd);
     static_assert(ub_reduce_inputs.shape_n > 0, "Combine UB overflow");
@@ -453,11 +545,11 @@ __aicore__ __forceinline__ void combine_reduce(__gm__ uint8_t* buffer, __gm__ rm
     if constexpr (kConfig.combine_data_as_flag) {
         ub_flag_buf = ub_ptr<float>(1, 1, kFlagBufAddr).ptr();
         ub_flag_sum = ub_ptr<float>(1, 1, kFlagSumAddr).ptr();
-        // Zero tail vector once if flag count is not a multiple of vector_float lanes.
+        // Zero batch flag buffer once if per-row flag count is not a multiple of vector_float lanes.
         constexpr uint32_t kFlagFloats = kConfig.get_data_as_flag_blocks() * layout::kDataAsFlagFlagFloats;
-        constexpr uint32_t kFlagBufFloats = (kFlagScratchBytes - sizeof(vector_float)) / sizeof(float);
-        if constexpr (kFlagFloats < kFlagBufFloats) {
-            vf_fill_float(ub_flag_buf, 0.0f, kFlagBufFloats);
+        constexpr uint32_t kFlagRowFloats = data_as_flag_row_bytes<kWorkspace>() / sizeof(float);
+        if constexpr (kFlagFloats < kFlagRowFloats) {
+            vf_fill_float(ub_flag_buf, 0.0f, kFlagBatchRows * kFlagRowFloats);
             notify<PIPE_V, PIPE_MTE2>(kPushFlagInitDone);
             wait<PIPE_V, PIPE_MTE2>(kPushFlagInitDone);
         }
@@ -957,17 +1049,23 @@ __aicore__ inline void aiv1_epilogue_comm(__gm__ uint8_t* buffer, __gm__ rmsnorm
     // Progress stays separate; push and early reduction share only the optional stages
     constexpr ub_ptr<uint32_t> ub_progress_delta(1, kNumUBAlignmentBytes / sizeof(uint32_t), aligned(ub_offsets.offset(1), kNumUBAlignmentBytes));
     constexpr ub_ptr<bfloat16_t> ub_push_token(1, kConfig.get_combine_row_bf16_elems(), ub_progress_delta.offset(1));
-    constexpr ub_ptr<uint64_t> ub_ready_sentinel(1, kDataBlockBytes / sizeof(uint64_t),
-        UBSizeBytes - (kConfig.combine_data_as_flag ? data_as_flag_scratch_bytes<kWorkspace>() : (kLowLatency ? kDataBlockBytes : 0)));
+    constexpr uint32_t kFlagReserve = kConfig.combine_data_as_flag ?
+        data_as_flag_scratch_bytes<kWorkspace>(kRMSNorm ? 1u : data_as_flag_max_batch_rows<kWorkspace>()) :
+        (kLowLatency ? kDataBlockBytes : 0);
+    constexpr ub_ptr<uint64_t> ub_ready_sentinel(1, kDataBlockBytes / sizeof(uint64_t), UBSizeBytes - kFlagReserve);
     static_assert(ub_push_token.offset(kNumPushStagesWithEarlyReduce) <= ub_ready_sentinel.addr, "AIV1 push UB overflow");
     constexpr auto ub_reduce_inputs = make_reduce_buffer<kWorkspace, kRMSNorm, rmsnorm_type>(ub_push_token.offset(kNumPushStagesWithEarlyReduce));
     if constexpr (not kLowLatency and kRMSNorm)
         static_assert(ub_reduce_inputs.addr + kConfig.hidden * (2 * sizeof(rmsnorm_type)) + sizeof(vector_float) <= UBSizeBytes);
     constexpr uint32_t num_push_stages_in_ub = (ub_ready_sentinel.addr - ub_push_token.addr) / ub_push_token.size_per_stage();
-    constexpr uint32_t num_push_stages =
 #if DEEP_GEMM_COMBINE_URMA
-        3;
+    constexpr uint32_t kUrmaControlBytes = aligned(static_cast<uint32_t>(sizeof(urma::State<kConfig.num_ranks>)), uint32_t{64}) +
+        (kCombineWqeRows + 1) * urma::kNumWQEBBBytes + 64u;
+    constexpr uint32_t kUrmaPushStagesInUb = (ub_ready_sentinel.addr - ub_push_token.addr - kUrmaControlBytes) / ub_push_token.size_per_stage();
+    constexpr uint32_t num_push_stages = kConfig.combine_data_as_flag ?
+        (kUrmaPushStagesInUb < kNumPushStages ? kUrmaPushStagesInUb : kNumPushStages) : 3u;
 #else
+    constexpr uint32_t num_push_stages =
         kLowLatency ? (num_push_stages_in_ub < kNumPushStages ? num_push_stages_in_ub : kNumPushStages) : kNumPushStagesWithEarlyReduce;
 #endif
 
