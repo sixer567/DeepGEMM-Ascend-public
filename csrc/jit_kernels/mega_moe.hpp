@@ -68,6 +68,10 @@ static void __instantiate() {{
         args.rms_weight != nullptr, args.timer != nullptr, static_cast<uint32_t>(config.pod_union_sync), args.no_dispatch,
         config.combine_sentinel);
     deep_jit::ascend::CompilerOptions options;
+    options.extra_bisheng_flags.emplace_back("-mllvm");
+    options.extra_bisheng_flags.emplace_back("-cce-aicore-dcci-insert-for-scalar=false");
+    options.extra_bisheng_flags.emplace_back("-mllvm");
+    options.extra_bisheng_flags.emplace_back("-cce-aicore-record-overflow=false");
     // CANN 9.3 的 Hcomm 设备头在 Bisheng C++20 下与系统 libstdc++ 冲突。
     if (args.urma_channels != nullptr)
         options.extra_bisheng_flags.emplace_back("-std=c++17");

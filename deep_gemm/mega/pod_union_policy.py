@@ -24,7 +24,7 @@ def select_pod_union_flash_policy(num_tokens: int, *, ep: int, local_ranks: int,
             (ep, local_ranks, hidden, intermediate_hidden, experts, topk, shared)
             != (64, 8, 5120, 2304, 384, 6, 1)):
         return PodUnionFlashPolicy(False, None, False)
-    if 1 <= num_tokens <= 128 and low_latency is True and not rms_norm:
+    if 1 <= num_tokens <= 4096 and low_latency is True and not rms_norm:
         return PodUnionFlashPolicy(False, None, True)
     if num_tokens == 256:
         return PodUnionFlashPolicy(True, None, False)

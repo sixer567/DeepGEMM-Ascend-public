@@ -713,7 +713,7 @@ if __name__ == '__main__':
     parser.add_argument('--dispatch-phase-dir', type=Path,
                         help='save rank-local raw URMA Dispatch phase records from a separate launch')
     parser.add_argument('--combine-sentinel', choices=('auto', '0', '1'), default='auto',
-                        help='use barrier-free sentinel polling for LL Combine (auto: BS<=128 MTE on, URMA off)')
+                        help='use barrier-free sentinel polling for LL Combine (auto: BS<=4096 MTE on, URMA off)')
     parser.add_argument('--skip-correctness', action='store_true')
     parser.add_argument('--skip-prof', action='store_true')
     parser.add_argument('--samples-dir', type=Path, help='原生记录msprof逐launch耗时；TileXR记录逐rank功能校验与裁剪模式event样本')

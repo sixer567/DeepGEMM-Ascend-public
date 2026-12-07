@@ -217,7 +217,7 @@ static auto get_symm_buffer_size_for_mega_moe(
         if (config.combine_sentinel) {
             const c10::DeviceGuard guard(handle.buffer.device());
             slice_buffer(handle.buffer, registered_workspace.combine_input.offset,
-                         {static_cast<int64_t>(config.num_topk) * config.num_max_tokens_per_rank * config.hidden}, torch::kInt16)
+                         {static_cast<int64_t>(config.num_combine_banks) * config.num_topk * config.num_max_tokens_per_rank * config.hidden}, torch::kInt16)
                 .fill_(static_cast<int16_t>(layout::kCombineSentinelU16));
         }
         return slice_workspace(registered_workspace, handle.buffer);
