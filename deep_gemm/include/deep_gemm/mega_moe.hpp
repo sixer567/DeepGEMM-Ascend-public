@@ -321,9 +321,9 @@ __aicore__ inline bool advance_combine_reduce(__gm__ uint8_t* buffer, __gm__ rms
                                          kSentinelStrideBytes, kSentinelMarkBytes);
                     notify<PIPE_MTE2, PIPE_V>(kSentinelProbeFull);
                     wait<PIPE_MTE2, PIPE_V>(kSentinelProbeFull);
-                    vf_check_packed_sentinel_u16<kTokenSentinelBlocks, kTokenStrideU16s>(
+                    vf_check_packed_sentinel_u16<kTokenSentinelBlocks>(
                         reinterpret_cast<__ubuf__ uint16_t*>(ub_probe_marks),
-                        1u, ub_check_results, layout::kCombineSentinelU16);
+                        ub_check_results, layout::kCombineSentinelU16);
                     notify<PIPE_V, PIPE_S>(kSentinelCheckDone);
                     wait<PIPE_V, PIPE_S>(kSentinelCheckDone);
                     const uint32_t hits = res_ptr[0];
@@ -356,9 +356,9 @@ __aicore__ inline bool advance_combine_reduce(__gm__ uint8_t* buffer, __gm__ rms
                     }
                     notify<PIPE_MTE2, PIPE_V>(kSentinelProbeFull);
                     wait<PIPE_MTE2, PIPE_V>(kSentinelProbeFull);
-                    vf_check_packed_sentinel_u16<kTokenSentinelBlocks, kTokenStrideU16s>(
+                    vf_check_packed_sentinel_u16<kTokenSentinelBlocks>(
                         reinterpret_cast<__ubuf__ uint16_t*>(ub_probe_marks),
-                        1u, ub_check_results, layout::kCombineSentinelU16);
+                        ub_check_results, layout::kCombineSentinelU16);
                     notify<PIPE_V, PIPE_S>(kSentinelCheckDone);
                     wait<PIPE_V, PIPE_S>(kSentinelCheckDone);
                     const uint32_t hits = res_ptr[0];
