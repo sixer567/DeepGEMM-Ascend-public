@@ -376,14 +376,15 @@ def test(local_rank, args):
         return select_pod_union_flash_policy(
             tokens, ep=num_ranks, local_ranks=args.num_processes, hidden=hidden,
             intermediate_hidden=intermediate, experts=experts, topk=topk, shared=shared,
-            low_latency=args.low_latency, force_mte=args.combine_policy == 'mte')
+            low_latency=args.low_latency, force_mte=args.combine_policy == 'mte',
+            rms_norm=args.rms_norm)
 
     def resolve_sentinel(policy):
-        if args.combine_sentinel == '0':
-            return False
-        if args.combine_sentinel == '1':
-            return not policy.combine_urma
-        return args.low_latency is not False and not args.rms_norm and not policy.combine_urma
+        mode = getattr(args, 'combine_sentinel', 'auto')
+        if mode == 'auto':
+            return policy.combine_sentinel or (
+                args.low_latency is not False and not args.rms_norm and not policy.combine_urma)
+        return mode == '1' or mode is True
 
     def layout_key(config):
         policy = policies[config]
@@ -559,7 +560,7 @@ if __name__ == '__main__':
     parser.add_argument('--combine-policy', choices=('auto', 'mte'), default='auto',
                         help='select the EP64 Flash Combine backend automatically, or force MTE')
     parser.add_argument('--combine-sentinel', choices=('auto', '0', '1'), default='auto',
-                        help='use barrier-free sentinel polling for LL Combine (auto: MTE on, URMA off)')
+                        help='use barrier-free sentinel polling for LL Combine (auto: EP64 Flash LL BS<=4096 on for MTE and URMA)')
     parser.add_argument('--num-correctness-tests', type=int, default=10, help='repeated runs across two inputs; 0 skips correctness')
     parser.add_argument('--skip-correctness', action='store_true')
     parser.add_argument('--skip-prof', action='store_true')
