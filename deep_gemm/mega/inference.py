@@ -37,7 +37,8 @@ class SymmBuffer:
                  activation: str = 'swiglu',
                  base: 'SymmBuffer | None' = None,
                  *, union_port_ids: Sequence[int] | None = None,
-                 union_sync: Literal['v2', 'v3', 'v4', 'v5'] | None = None):
+                 union_sync: Literal['v2', 'v3', 'v4', 'v5'] | None = None,
+                 combine_sentinel: bool | None = None):
         assert mma_type == 'fp8xfp4', 'Ascend MegaMoE currently supports only fp8xfp4'
         assert activation == 'swiglu', 'Ascend MegaMoE currently supports only swiglu'
         self.group = group
@@ -73,10 +74,17 @@ class SymmBuffer:
                 raise ValueError('POD Union phases require EP32 or EP64 with distinct consecutive blocks of eight ranks per port')
         self._union_port_ids = port_ids
         self._union_sync_mode = sync_mode
+        if base is not None:
+            if combine_sentinel is not None and bool(combine_sentinel) != base._combine_sentinel:
+                raise ValueError('combine_sentinel mode must match the base buffer')
+            self._combine_sentinel = base._combine_sentinel
+        else:
+            self._combine_sentinel = bool(combine_sentinel)
 
         num_bytes, slice_input_buffers = _C.get_symm_buffer_size_for_mega_moe(
             group.size(), num_experts, num_max_tokens_per_rank, num_topk,
-            hidden, intermediate_hidden, mma_type, activation, num_shared_experts, sync_mode)
+            hidden, intermediate_hidden, mma_type, activation, num_shared_experts, sync_mode,
+            self._combine_sentinel)
         if base is None:
             rank_idx = group.rank()
             self.handle = _C.SymmBuffer(rank_idx, group.size(),
@@ -245,5 +253,6 @@ def fp8_fp4_mega_moe(y: torch.Tensor,
         recipe,
         activation, activation_clamp,
         fast_math,
-        rms_weight, rms_eps, low_latency, timer, combine_urma, sym_buffer._union_sync_mode, before_launch
+        rms_weight, rms_eps, low_latency, timer, combine_urma, sym_buffer._union_sync_mode, before_launch,
+        sym_buffer._combine_sentinel
     )

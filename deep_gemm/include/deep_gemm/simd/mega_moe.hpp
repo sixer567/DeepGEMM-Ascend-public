@@ -252,4 +252,69 @@ __simd_vf__ inline void vf_rms_norm(__ubuf__ rmsnorm_type* row, __ubuf__ rmsnorm
     }
 }
 
+// Fill a 256B-aligned UB uint16_t buffer with a scalar value.
+template <uint32_t kNumU16s>
+__simd_vf__ inline void vf_fill_u16(__ubuf__ uint16_t* dst, uint16_t value) {
+    constexpr uint32_t kElemsPerVec = sizeof(vector_uint16_t) / sizeof(uint16_t);
+    static_assert(kNumU16s % kElemsPerVec == 0);
+    const auto mask_b16 = asc_create_mask_b16(PAT_ALL);
+    vector_uint16_t v;
+    asc_duplicate_scalar(v, value);
+    #pragma unroll
+    for (uint32_t i = 0; i < kNumU16s; i += kElemsPerVec)
+        asc_storealign(dst + i, v, mask_b16);
+}
+
+// Check packed 16-bit sentinel marks gathered via 1D strided MTE2 (dst_stride = sizeof(uint16_t)).
+// Each of num_units units occupies kUnitStrideU16s (256B-aligned) uint16_t elements,
+// holding kNumMarksU16 contiguous marks. Stores per-unit hit counts in out_sentinel_counts.
+template <uint32_t kNumMarksU16, uint32_t kUnitStrideU16s>
+__simd_vf__ inline void vf_check_packed_sentinel_u16(__ubuf__ uint16_t* marks, uint32_t num_units,
+                                                     __ubuf__ uint32_t* out_sentinel_counts,
+                                                     uint16_t sentinel_u16) {
+    constexpr uint32_t kElemsPerVec = sizeof(vector_uint16_t) / sizeof(uint16_t);
+    constexpr uint32_t kFullVecs = kNumMarksU16 / kElemsPerVec;
+    constexpr uint32_t kTailU16s = kNumMarksU16 % kElemsPerVec;
+    static_assert(kNumMarksU16 > 0 and kUnitStrideU16s % kElemsPerVec == 0);
+    static_assert((kFullVecs + (kTailU16s > 0)) * kElemsPerVec <= kUnitStrideU16s);
+    const auto mask_b16 = asc_create_mask_b16(PAT_ALL);
+    const auto false_mask = asc_not(mask_b16, mask_b16);
+    vector_uint16_t ones;
+    asc_duplicate_scalar(ones, uint16_t{1});
+    vector_bool tail_mask;
+    if constexpr (kTailU16s > 0) {
+        uint32_t tail_count = kTailU16s;
+        tail_mask = asc_update_mask_b16(tail_count);
+    }
+    for (uint32_t u = 0; u < num_units; ++ u) {
+        auto ptr = marks + u * kUnitStrideU16s;
+        vector_bool any_eq = false_mask;
+        if constexpr (kFullVecs > 0) {
+            #pragma unroll
+            for (uint32_t v = 0; v < kFullVecs; ++ v) {
+                vector_uint16_t val;
+                vector_bool eq;
+                asc_loadalign(val, ptr + v * kElemsPerVec);
+                asc_eq_scalar(eq, val, sentinel_u16, mask_b16);
+                asc_or(any_eq, any_eq, eq, mask_b16);
+            }
+        }
+        if constexpr (kTailU16s > 0) {
+            vector_uint16_t val;
+            vector_bool eq;
+            asc_loadalign(val, ptr + kFullVecs * kElemsPerVec);
+            asc_eq_scalar(eq, val, sentinel_u16, tail_mask);
+            if constexpr (kFullVecs > 0) {
+                asc_and(eq, eq, tail_mask, mask_b16);
+                asc_or(any_eq, any_eq, eq, mask_b16);
+            } else {
+                asc_and(any_eq, eq, tail_mask, mask_b16);
+            }
+        }
+        vector_uint32_t hits;
+        asc_reduce_sum(hits, ones, any_eq);
+        asc_storealign_1st(out_sentinel_counts + u, hits);
+    }
+}
+
 } // namespace deep_gemm::mega_moe
