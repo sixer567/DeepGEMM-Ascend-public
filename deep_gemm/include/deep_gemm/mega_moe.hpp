@@ -1855,10 +1855,16 @@ __aicore__ inline void aiv1_epilogue_comm(__gm__ uint8_t* buffer, __gm__ rmsnorm
         }
         return false;
     }, [&]() __aicore__ { comm::print_local_timeout(rank_idx); });
+#if DEEP_GEMM_COMBINE_URMA
+    urma::CompletionPoller deferred_urma_poller{};
+#endif
     if constexpr (kLowLatency) {
 #if DEEP_GEMM_COMBINE_URMA
         submit_urma();
-        retire_urma();
+        if constexpr (kConfig.combine_sentinel)
+            deferred_urma_poller = jetty.snapshot_poller();
+        else
+            retire_urma();
         wait<PIPE_MTE3, PIPE_S>(kCombineWqeDone);
         uint32_t num_urma_rows = jetty_state->committed_head - initial_urma_head;
         if (lag_enabled)
@@ -1884,10 +1890,25 @@ __aicore__ inline void aiv1_epilogue_comm(__gm__ uint8_t* buffer, __gm__ rmsnorm
         }
     }
     combine_reduce<kWorkspace, kLowLatency, kRMSNorm>(buffer, output, num_tokens, rank_idx, 2 * core_idx + 1, reduce, rms_weight, rms_eps, timer, [&]() __aicore__ {
+#if DEEP_GEMM_COMBINE_URMA
+        if constexpr (kConfig.combine_sentinel)
+            deferred_urma_poller.poll();
+#endif
         if (epi.phase != sched::BlockPhase::kDone)
             advance_epilogue(true);
         return epi.phase == sched::BlockPhase::kDone;
     });
+#if DEEP_GEMM_COMBINE_URMA
+    if constexpr (kLowLatency and kConfig.combine_sentinel) {
+        if (not deferred_urma_poller.done()) {
+            comm::wait_until([&]() __aicore__ {
+                deferred_urma_poller.poll();
+                return deferred_urma_poller.done();
+            }, [&]() __aicore__ { comm::print_local_timeout(rank_idx); });
+        }
+        asc_sync_data_barrier(DSB_DDR);
+    }
+#endif
 }
 
 // kLowLatency trades early combine reduction for faster small-batch dispatch, scheduling, and tail preload

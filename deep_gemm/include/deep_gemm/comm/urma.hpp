@@ -26,6 +26,38 @@ struct State {
     Peer peers[kNumRanks];
 };
 
+struct CompletionPoller {
+    uint64_t sq_tail = 0, cq = 0, cq_tail = 0, cq_doorbell = 0;
+    uint32_t sq_depth = 0, cq_depth = 0, cqe_bytes = 0;
+    uint32_t completions = 0, completed = 0;
+
+    __aicore__ bool done() const {
+        return completed == completions;
+    }
+
+    __aicore__ uint32_t poll() {
+        if (completed == completions)
+            return completed;
+        const uint32_t tail = completed;
+        const auto cqe = reinterpret_cast<__gm__ uint32_t*>(cq +
+            static_cast<uint64_t>(tail & (cq_depth - 1)) * cqe_bytes);
+        const uint32_t header = asc_load_dev(cqe);
+        if (((header >> 2) & 1) == ((tail & cq_depth) != 0))
+            return tail;
+        assert((header >> 16) == 0);
+        const auto sq_tail_ptr = reinterpret_cast<__gm__ uint32_t*>(sq_tail);
+        const uint32_t cur_sq_tail = asc_load_dev(sq_tail_ptr);
+        // CQEs count checkpoints; recover the completed SQ WQEBB from the CQE
+        const uint32_t completed_slot = asc_load_dev(cqe + 1) & (sq_depth - 1);
+        const uint32_t completed_head = cur_sq_tail + ((completed_slot - cur_sq_tail) & (sq_depth - 1)) + 1;
+        ++ completed;
+        asc_store_dev(reinterpret_cast<__gm__ uint32_t*>(cq_tail), completed);
+        asc_store_dev(reinterpret_cast<__gm__ uint32_t*>(cq_doorbell), completed & 0x00ffffffu);
+        asc_store_dev(sq_tail_ptr, completed_head);
+        return completed;
+    }
+};
+
 template <uint32_t kNumRanks, uint32_t kNumWQEStages, uint32_t kNumWQEPerStage, const auto& kWQEDone>
 struct Jetty {
     static_assert(kNumWQEStages > 0 and kNumWQEPerStage > 0);
@@ -248,6 +280,22 @@ struct Jetty {
         asc_store_dev(reinterpret_cast<__gm__ uint32_t*>(state->cq_doorbell), state->completed & 0x00ffffffu);
         asc_store_dev(sq_tail_ptr, completed_head);
         return state->completed;
+    }
+
+    __aicore__ CompletionPoller snapshot_poller() const {
+        CompletionPoller poller{};
+        if constexpr (kNumRanks == 1)
+            return poller;
+        poller.sq_tail = state->sq_tail;
+        poller.cq = state->cq;
+        poller.cq_tail = state->cq_tail;
+        poller.cq_doorbell = state->cq_doorbell;
+        poller.sq_depth = state->sq_depth;
+        poller.cq_depth = state->cq_depth;
+        poller.cqe_bytes = state->cqe_bytes;
+        poller.completions = state->completions;
+        poller.completed = state->completed;
+        return poller;
     }
 
 };
