@@ -557,7 +557,7 @@ if __name__ == '__main__':
     parser.add_argument('--combine-policy', choices=('auto', 'mte'), default='auto',
                         help='select the EP64 Flash Combine backend automatically, or force MTE')
     parser.add_argument('--combine-sentinel', choices=('auto', '0', '1'), default='auto',
-                        help='use barrier-free sentinel polling for LL Combine (auto: BS<=4096 MTE on, URMA off)')
+                        help='use barrier-free sentinel polling for LL Combine (auto: EP64 Flash LL BS<=4096 on for MTE and URMA)')
     parser.add_argument('--num-correctness-tests', type=int, default=10, help='repeated runs across two inputs; 0 skips correctness')
     parser.add_argument('--skip-correctness', action='store_true')
     parser.add_argument('--skip-prof', action='store_true')
