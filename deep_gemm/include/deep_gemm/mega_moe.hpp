@@ -2434,8 +2434,6 @@ __global__ __mix__(1, 2) void mega_moe_impl(__gm__ rmsnorm_type* output, __gm__ 
       if constexpr (not kNoDispatch) {
         notify<PIPE_V, PIPE_S>(kMetadataDone);
         wait<PIPE_V, PIPE_S>(kMetadataDone);
-        const uint32_t prev_num_tokens = kConfig.combine_sentinel ?
-            static_cast<uint32_t>(asc_load_dev(&kWorkspace.retired.get_ptr(buffer)->reserved)) : 0u;
         if constexpr (kConfig.pod_union_fixed_m) {
             const auto ready = kWorkspace.pod_v4_schedule_ready.get_ptr(buffer);
             if (core_idx == 0) {
@@ -2457,6 +2455,8 @@ __global__ __mix__(1, 2) void mega_moe_impl(__gm__ rmsnorm_type* output, __gm__ 
         }
         timer.end(AIV_METADATA);
       }
+        const uint32_t prev_num_tokens = kConfig.combine_sentinel ?
+            static_cast<uint32_t>(asc_load_dev(&kWorkspace.retired.get_ptr(buffer)->reserved)) : 0u;
         const uint32_t num_routed_m_blocks = asc_load_dev(routed_m_block_count_ptr) & layout::kCountValueMask;
 
         // Publish this core's metadata completion to AIV1 via GM and AIC via event

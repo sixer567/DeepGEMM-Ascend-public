@@ -41,7 +41,6 @@ class SymmBuffer:
                  *, union_port_ids: Sequence[int] | None = None,
                  union_sync: Literal['v2', 'v3', 'v4', 'v5'] | None = None,
                  dispatch_urma_write: bool | None = None,
-
                  combine_sentinel: bool | None = None):
         assert mma_type == 'fp8xfp4', 'Ascend MegaMoE currently supports only fp8xfp4'
         assert activation == 'swiglu', 'Ascend MegaMoE currently supports only swiglu'

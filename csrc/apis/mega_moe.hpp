@@ -153,8 +153,6 @@ struct SymmBuffer {
         return workspace;
     }
 
-    bool uses_combine_sentinel() const { return combine_sentinel; }
-
 private:
     uint32_t num_max_progress_blocks = 0;
     layout::PodUnionSync pod_union_sync = layout::PodUnionSync::kOff;
@@ -294,7 +292,8 @@ static void fp8_fp4_mega_moe(
     const auto requested = get_workspace(num_ranks, num_experts, num_max_tokens_per_rank, num_topk,
                                          hidden, intermediate_hidden, num_shared_experts, pod_union_sync, combine_sentinel);
     const bool dispatch = handle.dispatch_urma_write;
-    DJ_HOST_ASSERT(not (dispatch and combine_sentinel), "Sentinel Combine requires the native Combine kernel");
+    DJ_HOST_ASSERT(not combine_sentinel or (not dispatch and not no_dispatch),
+                   "Sentinel Combine requires a full native launch to advance the dispatch epoch");
     const std::vector<std::string> modes{"full", "dispatch", "combine", "no-combine", "no-dispatch", "dispatch-combine"};
     const auto mode = std::find(modes.begin(), modes.end(), tilexr_op_mode);
     TORCH_CHECK(mode != modes.end(), "Unknown TileXR op-mode");
@@ -512,8 +511,7 @@ static void register_apis(py::module_& m) {
     m.def("_mega_moe_no_dispatch_views", [](SymmBuffer& handle, uint32_t experts, uint32_t capacity,
             uint32_t topk, uint32_t hidden, uint32_t intermediate, uint32_t shared) {
         const auto world = static_cast<uint32_t>(handle.buffer_ptrs.size());
-        const auto w = handle.get_workspace(get_workspace(world, experts, capacity, topk, hidden, intermediate, shared, 0,
-                                                          handle.uses_combine_sentinel()).config);
+        const auto w = handle.get_workspace(get_workspace(world, experts, capacity, topk, hidden, intermediate, shared, 0).config);
         const auto& b = handle.buffer;
         return py::make_tuple(
             slice_buffer(b, w.expert_src_m_end.offset, {experts / world, w.config.src_m_end_gm_stride}, torch::kInt32),

@@ -185,13 +185,17 @@ Mega MoE fuses EP dispatch, two grouped GEMMs, SwiGLU, and combine. Benchmarked 
 默认走 LL，使用 FP8 激活、FP4 路由专家权重、一个 FP8 共享专家、384 个路由专家、Top-6、H=5120、I=2304、clamp=10。
 默认输入按专家严格均衡，每 rank 的 token 数依次为 32、64、128、256、512、1024。`--routing uniform` 可改用随机路由。
 
-EP64 Flash 一键测和 `tests/test_mega_moe.py` 在显式 LL 模式且未启用 RMSNorm 时，默认对每卡 BS 1–4096 使用带 sentinel 轮询的 Base MTE。
+EP64 Flash 一键测和 `tests/test_mega_moe.py` 按每卡 BS 选择 Combine 后端；显式 LL 且未启用 RMSNorm 时，BS 1–4096 的 MTE 和 URMA 都默认开启 sentinel 轮询。
 
 | 每卡 BS | Combine |
 | --- | --- |
-| 1–4096 | Base MTE + sentinel |
+| 32、64、128 | Base MTE + sentinel |
+| 256 | V0 URMA + sentinel |
+| 512、1024 | V5 Lag URMA + sentinel |
+| 1–4096 内其他 BS | Base MTE + sentinel |
 
-其他模型形状沿用各自的选择策略。`--combine-policy mte --combine-sentinel 0` 可强制使用普通 MTE 对照。
+URMA sentinel 路径在 reduce 期间轮询 completion，返回前完成回收。
+其他模型形状沿用各自的选择策略。`--combine-sentinel 0` 关闭 sentinel，保持按 BS 选择后端；`--combine-policy mte` 强制使用 MTE，仍默认开启 sentinel；普通 MTE 对照使用 `--combine-policy mte --combine-sentinel 0`。
 EP64 启动默认开启时钟对齐。普通启动可用 `--clock-align 0` 关闭，受限 SSH 从 Git 快照读取默认值。
 V5 按启动器的节点顺序将前四台、后四台分组。POD 上应按实际 Union 端口分组排列 `--hosts`。
 Mixed M-block 的路由会进入 V5 内的固定 M-block 分段路径。
