@@ -413,16 +413,16 @@ def test(local_rank, args):
             tokens, ep=num_ranks, local_ranks=args.num_processes, hidden=hidden,
             intermediate_hidden=intermediate, experts=experts, topk=topk, shared=shared,
             low_latency=args.low_latency, force_mte=args.combine_policy == 'mte' or dispatch_urma_write,
-            force_urma_v0=args.combine_policy == 'urma-v0')
+            force_urma_v0=args.combine_policy == 'urma-v0', rms_norm=args.rms_norm)
 
     def resolve_sentinel(policy):
-        if dispatch_urma_write:
+        if dispatch_urma_write or args.op_mode != 'full':
             return False
-        if args.combine_sentinel == '0':
-            return False
-        if args.combine_sentinel == '1':
-            return not policy.combine_urma
-        return args.low_latency is not False and not args.rms_norm and not policy.combine_urma
+        mode = getattr(args, 'combine_sentinel', 'auto')
+        if mode == 'auto':
+            return policy.combine_sentinel or (
+                args.low_latency is not False and not args.rms_norm and not policy.combine_urma)
+        return mode == '1' or mode is True
 
     def layout_key(config):
         policy = policies[config]
@@ -716,7 +716,7 @@ if __name__ == '__main__':
     parser.add_argument('--dispatch-phase-dir', type=Path,
                         help='save rank-local raw URMA Dispatch phase records from a separate launch')
     parser.add_argument('--combine-sentinel', choices=('auto', '0', '1'), default='auto',
-                        help='use barrier-free sentinel polling for LL Combine (auto: MTE on, URMA off)')
+                        help='use barrier-free sentinel polling for LL Combine (auto: EP64 Flash LL BS<=4096 on for MTE and URMA)')
     parser.add_argument('--skip-correctness', action='store_true')
     parser.add_argument('--skip-prof', action='store_true')
     parser.add_argument('--samples-dir', type=Path, help='原生记录msprof逐launch耗时；TileXR记录逐rank功能校验与裁剪模式event样本')
@@ -779,6 +779,8 @@ if __name__ == '__main__':
             parser.error('--dispatch-urma-write uses --dispatch-phase-dir in place of the native timer')
     elif args.dispatch_phase_dir is not None:
         parser.error('--dispatch-phase-dir requires --dispatch-urma-write')
+    if args.combine_sentinel == '1' and (args.comm_backend == 'tilexr' or args.dispatch_urma_write or args.op_mode != 'full'):
+        parser.error('--combine-sentinel=1 requires the native full kernel')
     if args.combine_sentinel == '1' and (args.low_latency is False or args.rms_norm):
         parser.error('--combine-sentinel=1 requires --low-latency=1 and --rms-norm=0')
     if args.rms_norm and args.rms_eps is None:
