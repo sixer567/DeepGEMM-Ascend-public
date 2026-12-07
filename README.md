@@ -183,15 +183,13 @@ Mega MoE fuses EP dispatch, two grouped GEMMs, SwiGLU, and combine. Benchmarked 
 默认走 LL，使用 FP8 激活、FP4 路由专家权重、一个 FP8 共享专家、384 个路由专家、Top-6、H=5120、I=2304、clamp=10。
 默认输入按专家严格均衡，每 rank 的 token 数依次为 32、64、128、256、512、1024。`--routing uniform` 可改用随机路由。
 
-EP64 Flash 一键测和 `tests/test_mega_moe.py` 默认按实际每卡 BS 选择 Combine。
+EP64 Flash 一键测和 `tests/test_mega_moe.py` 在显式 LL 模式且未启用 RMSNorm 时，默认对每卡 BS 1–4096 使用带 sentinel 轮询的 Base MTE。
 
 | 每卡 BS | Combine |
 | --- | --- |
-| 32、64、128 | Base MTE |
-| 256 | V0 URMA |
-| 512、1024 | V5 Lag |
+| 1–4096 | Base MTE + sentinel |
 
-其他档位和模型形状沿用 MTE。`--combine-policy mte` 可强制使用 MTE 对照。
+其他模型形状沿用各自的选择策略。`--combine-policy mte --combine-sentinel 0` 可强制使用普通 MTE 对照。
 EP64 启动默认开启时钟对齐。普通启动可用 `--clock-align 0` 关闭，受限 SSH 从 Git 快照读取默认值。
 V5 按启动器的节点顺序将前四台、后四台分组。POD 上应按实际 Union 端口分组排列 `--hosts`。
 Mixed M-block 的路由会进入 V5 内的固定 M-block 分段路径。

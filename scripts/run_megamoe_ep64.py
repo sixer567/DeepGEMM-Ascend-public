@@ -288,7 +288,7 @@ def main():
     parser.add_argument('--combine-policy', choices=('auto', 'mte'), default='auto',
                         help='select the EP64 Flash Combine backend automatically, or force MTE')
     parser.add_argument('--combine-sentinel', choices=('auto', '0', '1'), default='auto',
-                        help='use barrier-free sentinel polling for LL Combine (auto: BS<=128 MTE on, URMA off)')
+                        help='use barrier-free sentinel polling for LL Combine (auto: BS<=4096 MTE on, URMA off)')
     parser.add_argument('--repo', default=str(Path(__file__).resolve().parents[1]), help='same absolute checkout path on every node')
     parser.add_argument('--env-file', help='absolute shell environment file available on every node')
     parser.add_argument('--python', default='python3', help='worker interpreter after environment setup')

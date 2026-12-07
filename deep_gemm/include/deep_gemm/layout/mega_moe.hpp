@@ -32,11 +32,13 @@ constexpr uint32_t kCountArrivalBit = 1u << 24;
 constexpr uint32_t kCountValueMask = kCountArrivalBit - 1;
 // Fast-metadata slots assume unique experts per token and num_tokens <= kNumFastSrcSlotsPerExpert
 constexpr uint32_t kRecordArrivalBit = 1u << 31, kNumFastSrcSlotsPerExpert = kNumCompletionMBlocks * BLOCK_M;
-// Non-canonical BF16 NaN sentinel for barrier-free combine polling (hardware FP units emit canonical qNaN 0x7FC0)
-constexpr uint16_t kCombineSentinelU16 = 0x7F81u;
-constexpr uint32_t kCombineSentinelU32 = (uint32_t{kCombineSentinelU16} << 16) | kCombineSentinelU16;
-constexpr uint64_t kCombineSentinelU64 = (uint64_t{kCombineSentinelU32} << 32) | kCombineSentinelU32;
+// Non-canonical negative BF16 qNaN (0xFFFF) sentinel for barrier-free combine polling
+// (hardware FP units emit canonical qNaN 0x7FC0; 0xFFFF avoids sNaN invalid-op flags and fills via memset 0xFF)
+constexpr uint16_t kCombineSentinelU16 = 0xFFFFu;
+constexpr uint32_t kCombineSentinelU32 = ~uint32_t{0};
+constexpr uint64_t kCombineSentinelU64 = ~uint64_t{0};
 constexpr uint32_t kNumRecvCountSlots = 2;
+constexpr uint32_t kNumCombineBanks = 2;
 
 // Routed progress counts cores or GEMM N blocks
 enum ProgressStage : uint32_t {
@@ -113,6 +115,8 @@ struct Config {
 
     // Size from the registered limit, not active T
     const uint64_t num_ring_rows = static_cast<uint64_t>(get_num_ring_blocks()) * BLOCK_M;
+    const uint32_t num_combine_banks = combine_sentinel ? kNumCombineBanks : 1u;
+    const uint64_t num_routed_combine_rows = static_cast<uint64_t>(num_max_tokens_per_rank) * num_topk;
 
     // Source-prefix row strides in uint32_t elements, for UB and GM respectively
     const uint64_t src_m_end_ub_stride = aligned(num_ranks, 32 / sizeof(uint32_t));
@@ -169,8 +173,13 @@ struct Config {
                static_cast<uint64_t>(src_rank_idx) * (kNumMaxExperts / num_ranks) + local_expert_idx;
     }
 
+    constexpr __aicore__ __attribute__((always_inline)) uint64_t get_combine_bank_row_offset(uint64_t epoch) const {
+        return combine_sentinel ? (epoch & 1u) * num_routed_combine_rows : 0u;
+    }
+
+    // Token-major [token, topk, hidden] for routed slots; contiguous [token, hidden] after routed banks for shared
     constexpr __aicore__ __attribute__((always_inline)) uint64_t get_combine_m_idx(uint64_t slot_idx, uint64_t token_idx) const {
-        return slot_idx * num_max_tokens_per_rank + token_idx;
+        return slot_idx < num_topk ? token_idx * num_topk + slot_idx : num_combine_banks * num_routed_combine_rows + token_idx;
     }
 
     template <bool kLowLatency>
@@ -320,9 +329,10 @@ public:
         .output = {next_offset, config.num_ring_rows * config.hidden, kNumBufferAlignmentBytes},
     };
 
-    // One BF16 slot per route, plus one combined shared slot
+    // Token-major routed banks [bank, token, topk, hidden], followed by contiguous shared [token, hidden]
     Buffer<bf16_t> combine_input{
-        next_offset, static_cast<uint64_t>(config.num_topk + (config.num_shared_experts > 0)) * config.num_max_tokens_per_rank * config.hidden,
+        next_offset, (config.num_combine_banks * config.num_routed_combine_rows +
+                      (config.num_shared_experts > 0 ? config.num_max_tokens_per_rank : 0u)) * config.hidden,
         kNumBufferAlignmentBytes};
 
     // Shared Linear2 inputs; Linear1 reads original tokens

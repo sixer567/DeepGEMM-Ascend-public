@@ -278,64 +278,37 @@ __simd_vf__ inline void vf_check_sentinel_rows(__ubuf__ uint32_t* rows, uint32_t
     static_assert(kRowU32s % kStrideU32s == 0 and kStrideU32s >= kElemsPerVec and kStrideU32s % kElemsPerVec == 0);
     static_assert(kMarkU32s > 0 and kMarkU32s <= kElemsPerVec and kNumBlocks % 2 == 0);
     const auto mask_b32 = asc_create_mask_b32(PAT_ALL);
-    vector_int32_t lanes;
-    vector_bool tail_mask;
-    asc_arange(lanes, 0);
-    asc_ge_scalar(tail_mask, reinterpret_cast<vector_uint32_t&>(lanes), kElemsPerVec - kMarkU32s, mask_b32);
-    vector_uint32_t ones, total_hits;
+    const auto false_mask = asc_not(mask_b32, mask_b32);
+    uint32_t head_count = kElemsPerVec - kMarkU32s;
+    const auto tail_mask = asc_not(asc_update_mask_b32(head_count), mask_b32);
+    vector_uint32_t ones;
     asc_duplicate_scalar(ones, uint32_t{1});
-    if constexpr (kWriteSummary)
-        asc_duplicate_scalar(total_hits, uint32_t{0});
+    vector_bool total_eq = false_mask;
     auto ptr = rows + kMarkVecOffsetU32s;
     for (uint32_t r = 0; r < num_rows; ++ r) {
-        vector_uint32_t hits0, hits1;
-        asc_duplicate_scalar(hits0, uint32_t{0});
-        asc_duplicate_scalar(hits1, uint32_t{0});
-        if constexpr (kNumBlocks % 4 == 0) {
-            vector_uint32_t hits2, hits3;
-            asc_duplicate_scalar(hits2, uint32_t{0});
-            asc_duplicate_scalar(hits3, uint32_t{0});
-            #pragma unroll
-            for (uint32_t b = 0; b < kNumBlocks; b += 4) {
-                vector_uint32_t v0, v1, v2, v3;
-                vector_bool eq0, eq1, eq2, eq3;
-                asc_loadalign_postupdate(v0, ptr, kStrideU32s);
-                asc_loadalign_postupdate(v1, ptr, kStrideU32s);
-                asc_loadalign_postupdate(v2, ptr, kStrideU32s);
-                asc_loadalign_postupdate(v3, ptr, kStrideU32s);
-                asc_eq_scalar(eq0, v0, sentinel_u32, tail_mask);
-                asc_eq_scalar(eq1, v1, sentinel_u32, tail_mask);
-                asc_eq_scalar(eq2, v2, sentinel_u32, tail_mask);
-                asc_eq_scalar(eq3, v3, sentinel_u32, tail_mask);
-                asc_select(hits0, ones, hits0, eq0);
-                asc_select(hits1, ones, hits1, eq1);
-                asc_select(hits2, ones, hits2, eq2);
-                asc_select(hits3, ones, hits3, eq3);
-            }
-            asc_or(hits0, hits0, hits1, tail_mask);
-            asc_or(hits2, hits2, hits3, tail_mask);
-            asc_or(hits0, hits0, hits2, tail_mask);
-        } else {
-            #pragma unroll
-            for (uint32_t b = 0; b < kNumBlocks; b += 2) {
-                vector_uint32_t v0, v1;
-                vector_bool eq0, eq1;
-                asc_loadalign_postupdate(v0, ptr, kStrideU32s);
-                asc_loadalign_postupdate(v1, ptr, kStrideU32s);
-                asc_eq_scalar(eq0, v0, sentinel_u32, tail_mask);
-                asc_eq_scalar(eq1, v1, sentinel_u32, tail_mask);
-                asc_select(hits0, ones, hits0, eq0);
-                asc_select(hits1, ones, hits1, eq1);
-            }
-            asc_or(hits0, hits0, hits1, tail_mask);
+        vector_bool any_eq0 = false_mask, any_eq1 = false_mask;
+        // Two predicate accumulators keep VF register pressure within the no-spill budget.
+        #pragma unroll
+        for (uint32_t b = 0; b < kNumBlocks; b += 2) {
+            vector_uint32_t v0, v1;
+            vector_bool eq0, eq1;
+            asc_loadalign_postupdate(v0, ptr, kStrideU32s);
+            asc_loadalign_postupdate(v1, ptr, kStrideU32s);
+            asc_eq_scalar(eq0, v0, sentinel_u32, tail_mask);
+            asc_eq_scalar(eq1, v1, sentinel_u32, tail_mask);
+            asc_or(any_eq0, any_eq0, eq0, tail_mask);
+            asc_or(any_eq1, any_eq1, eq1, tail_mask);
         }
+        asc_or(any_eq0, any_eq0, any_eq1, tail_mask);
         if constexpr (kWriteSummary)
-            asc_or(total_hits, total_hits, hits0, tail_mask);
-        asc_reduce_sum(hits0, hits0, tail_mask);
-        asc_storealign_1st(out_sentinel_counts + r, hits0);
+            asc_or(total_eq, total_eq, any_eq0, tail_mask);
+        vector_uint32_t hits;
+        asc_reduce_sum(hits, ones, any_eq0);
+        asc_storealign_1st(out_sentinel_counts + r, hits);
     }
     if constexpr (kWriteSummary) {
-        asc_reduce_sum(total_hits, total_hits, tail_mask);
+        vector_uint32_t total_hits;
+        asc_reduce_sum(total_hits, ones, total_eq);
         asc_storealign_1st(out_sentinel_counts + num_rows, total_hits);
     }
 }
@@ -357,13 +330,11 @@ __simd_vf__ inline void vf_combine_reduce_sentinel(__ubuf__ bfloat16_t* inputs, 
     const auto mask_b32 = asc_create_mask_b32(PAT_ALL);
     vector_bfloat16_t zero_bf16;
     asc_duplicate_scalar(zero_bf16, static_cast<bfloat16_t>(0.0f));
-    vector_int32_t lanes;
-    vector_bool tail_mask;
-    asc_arange(lanes, 0);
-    asc_ge_scalar(tail_mask, reinterpret_cast<vector_uint32_t&>(lanes), kElemsPerU32Vec - kMarkU32s, mask_b32);
-    vector_uint32_t ones, hits;
+    uint32_t head_count = kElemsPerU32Vec - kMarkU32s;
+    const auto tail_mask = asc_not(asc_update_mask_b32(head_count), mask_b32);
+    vector_bool any_eq = asc_not(mask_b32, mask_b32);
+    vector_uint32_t ones;
     asc_duplicate_scalar(ones, uint32_t{1});
-    asc_duplicate_scalar(hits, uint32_t{0});
     auto output_ptr = output;
     for (uint32_t channel_idx = 0; channel_idx < kHidden; channel_idx += kStrideElems) {
         #pragma unroll
@@ -379,7 +350,7 @@ __simd_vf__ inline void vf_combine_reduce_sentinel(__ubuf__ bfloat16_t* inputs, 
                 if (v == kStrideVecs - 1) {
                     vector_bool eq;
                     asc_eq_scalar(eq, reinterpret_cast<vector_uint32_t&>(value), sentinel_u32, tail_mask);
-                    asc_select(hits, ones, hits, eq);
+                    asc_or(any_eq, any_eq, eq, tail_mask);
                 }
                 asc_intlv(reinterpret_cast<vector_bfloat16_t&>(value0), reinterpret_cast<vector_bfloat16_t&>(value1), zero_bf16, value);
                 asc_add(sum0, sum0, value0, mask_b32);
@@ -407,35 +378,35 @@ __simd_vf__ inline void vf_combine_reduce_sentinel(__ubuf__ bfloat16_t* inputs, 
             }
         }
     }
-    asc_reduce_sum(hits, hits, tail_mask);
+    vector_uint32_t hits;
+    asc_reduce_sum(hits, ones, any_eq);
     asc_storealign_1st(out_sentinel_count, hits);
 }
 
-// Check packed contiguous trailing sentinel marks gathered via strided MTE2.
-// Each of num_routes routes occupies kRouteStrideU32s (256B-aligned) uint32_t elements in marks,
-// containing kNumMarksU32 contiguous mark words. Stores per-route hit counts in out_sentinel_counts[0..num_routes-1].
-template <uint32_t kNumMarksU32, uint32_t kRouteStrideU32s>
-__simd_vf__ inline void vf_check_packed_sentinel_marks(__ubuf__ uint32_t* marks, uint32_t num_routes,
+// Check packed contiguous trailing sentinel marks gathered via 1D strided MTE2.
+// Each of num_units units (whole token or single route) occupies kUnitStrideU32s (256B-aligned) uint32_t elements
+// in marks, containing kNumMarksU32 contiguous 32-bit mark words. Stores per-unit hit counts in out_sentinel_counts.
+template <uint32_t kNumMarksU32, uint32_t kUnitStrideU32s>
+__simd_vf__ inline void vf_check_packed_sentinel_marks(__ubuf__ uint32_t* marks, uint32_t num_units,
                                                        __ubuf__ uint32_t* out_sentinel_counts,
                                                        uint32_t sentinel_u32) {
     constexpr uint32_t kElemsPerVec = sizeof(vector_uint32_t) / sizeof(uint32_t);
     constexpr uint32_t kFullVecs = kNumMarksU32 / kElemsPerVec;
     constexpr uint32_t kTailU32s = kNumMarksU32 % kElemsPerVec;
-    static_assert(kNumMarksU32 > 0 and kRouteStrideU32s % kElemsPerVec == 0);
-    static_assert((kFullVecs + (kTailU32s > 0)) * kElemsPerVec <= kRouteStrideU32s);
+    static_assert(kNumMarksU32 > 0 and kUnitStrideU32s % kElemsPerVec == 0);
+    static_assert((kFullVecs + (kTailU32s > 0)) * kElemsPerVec <= kUnitStrideU32s);
     const auto mask_b32 = asc_create_mask_b32(PAT_ALL);
+    const auto false_mask = asc_not(mask_b32, mask_b32);
     vector_uint32_t ones;
     asc_duplicate_scalar(ones, uint32_t{1});
     vector_bool tail_mask;
     if constexpr (kTailU32s > 0) {
-        vector_int32_t lanes;
-        asc_arange(lanes, 0);
-        asc_lt_scalar(tail_mask, reinterpret_cast<vector_uint32_t&>(lanes), kTailU32s, mask_b32);
+        uint32_t tail_count = kTailU32s;
+        tail_mask = asc_update_mask_b32(tail_count);
     }
-    for (uint32_t r = 0; r < num_routes; ++ r) {
-        auto ptr = marks + r * kRouteStrideU32s;
-        vector_uint32_t hits;
-        asc_duplicate_scalar(hits, uint32_t{0});
+    for (uint32_t u = 0; u < num_units; ++ u) {
+        auto ptr = marks + u * kUnitStrideU32s;
+        vector_bool any_eq = false_mask;
         if constexpr (kFullVecs > 0) {
             #pragma unroll
             for (uint32_t v = 0; v < kFullVecs; ++ v) {
@@ -443,23 +414,21 @@ __simd_vf__ inline void vf_check_packed_sentinel_marks(__ubuf__ uint32_t* marks,
                 vector_bool eq;
                 asc_loadalign(val, ptr + v * kElemsPerVec);
                 asc_eq_scalar(eq, val, sentinel_u32, mask_b32);
-                asc_select(hits, ones, hits, eq);
+                asc_or(any_eq, any_eq, eq, mask_b32);
             }
         }
         if constexpr (kTailU32s > 0) {
-            vector_uint32_t val, tail_hits;
+            vector_uint32_t val;
             vector_bool eq;
-            asc_duplicate_scalar(tail_hits, uint32_t{0});
             asc_loadalign(val, ptr + kFullVecs * kElemsPerVec);
             asc_eq_scalar(eq, val, sentinel_u32, tail_mask);
-            asc_select(tail_hits, ones, tail_hits, eq);
-            asc_or(hits, hits, tail_hits, tail_mask);
+            // Preserve hits from full vectors outside the final partial vector.
+            asc_and(eq, eq, tail_mask, mask_b32);
+            asc_or(any_eq, any_eq, eq, mask_b32);
         }
-        if constexpr (kFullVecs > 0)
-            asc_reduce_sum(hits, hits, mask_b32);
-        else
-            asc_reduce_sum(hits, hits, tail_mask);
-        asc_storealign_1st(out_sentinel_counts + r, hits);
+        vector_uint32_t hits;
+        asc_reduce_sum(hits, ones, any_eq);
+        asc_storealign_1st(out_sentinel_counts + u, hits);
     }
 }
 
