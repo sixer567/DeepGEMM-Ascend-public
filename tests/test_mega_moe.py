@@ -305,7 +305,7 @@ def check_correctness(case, num_runs, low_latency=None, *, mte_reference=None):
                 unnormalized = case.run_fused(out=torch.full_like(output, float('nan')), use_rms_norm=False,
                                               low_latency=low_latency)
                 check_output(output, unnormalized, case.rms_weight, case.rms_eps)
-            if low_latency is None and not case.combine_urma and seed_offset == 0:
+            if low_latency is None and not case.combine_urma and not case.buffer._combine_sentinel and seed_offset == 0:
                 if case.y.size(0) <= 4096:
                     for mode in (True, False):
                         alt = case.run_fused(out=torch.full_like(output, float('nan')), low_latency=mode)
@@ -415,12 +415,26 @@ def test(local_rank, args):
             low_latency=args.low_latency, force_mte=args.combine_policy == 'mte' or dispatch_urma_write,
             force_urma_v0=args.combine_policy == 'urma-v0')
 
+    def resolve_sentinel(policy):
+        if dispatch_urma_write:
+            return False
+        if args.combine_sentinel == '0':
+            return False
+        if args.combine_sentinel == '1':
+            return not policy.combine_urma
+        return args.low_latency is not False and not args.rms_norm and not policy.combine_urma
+
+    def layout_key(config):
+        policy = policies[config]
+        return policy.union_sync, resolve_sentinel(policy)
+
     def buffer_key(config, *, use_dispatch=True):
         (hidden, intermediate), experts, topk, tokens, shared, capacity, _ = config
         capacity = max(tokens, 1) if capacity is None else capacity
+        union_sync, use_sentinel = layout_key(config)
         num_bytes = deep_gemm._C.get_symm_buffer_size_for_mega_moe(
             num_ranks, experts, capacity, topk, hidden, intermediate, 'fp8xfp4', 'swiglu', shared,
-            5 if policies[config].union_sync == 'v5' else 0, **(dispatch_options if use_dispatch else {}))[0]
+            5 if union_sync == 'v5' else 0, dispatch_urma_write and use_dispatch, use_sentinel)[0]
         return num_bytes, capacity, experts, topk, shared
 
     if dispatch_urma_write and num_ranks != 64:
@@ -431,20 +445,21 @@ def test(local_rank, args):
     rank_hosts = [r // args.num_processes for r in range(num_ranks)]
     bases = {}
     urma_counters = {}
-    # 两种布局分别复用一块 GM。URMA 在分片 JIT 前由全 rank 一起建链。
-    for union_sync in (None, 'v5'):
-        layout_configs = [config for config in args.configs if policies[config].union_sync == union_sync]
+    # 按 (union_sync, combine_sentinel) 分别复用一块 GM。URMA 在分片 JIT 前由全 rank 一起建链。
+    for key in dict.fromkeys(layout_key(config) for config in args.configs):
+        union_sync, use_sentinel = key
+        layout_configs = [config for config in args.configs if layout_key(config) == key]
         if not layout_configs:
             continue
         (hidden, intermediate), experts, topk, tokens, shared, capacity, _ = max(layout_configs, key=buffer_key)
         base = deep_gemm.SymmBuffer(
             group, experts, max(tokens, 1) if capacity is None else capacity, topk, hidden, intermediate,
             num_shared_experts=shared, union_sync=union_sync,
-            union_port_ids=rank_hosts if union_sync else None, **dispatch_options)
+            union_port_ids=rank_hosts if union_sync else None, combine_sentinel=use_sentinel, **dispatch_options)
         if any(policies[config].combine_urma for config in layout_configs):
-            urma_counters[union_sync] = base.prepare_combine_urma(
+            urma_counters[key] = base.prepare_combine_urma(
                 None if num_ranks == args.num_processes else rank_hosts, ports=args.urma_ports)
-        bases[union_sync] = base
+        bases[key] = base
     mte_base = None
     if dispatch_urma_write and not args.skip_correctness:
         config = max(args.configs, key=lambda cfg: buffer_key(cfg, use_dispatch=False))
@@ -469,7 +484,7 @@ def test(local_rank, args):
         # Reuse weights and the reference communicator; rebuild fused views for each token count
         case = MegaMoECase(group, hidden, intermediate_hidden, num_experts, num_topk, num_max_tokens, shared,
                            activation_clamp=clamp, with_baseline=args.op_mode == 'full' and not args.skip_baseline and num_ranks > 1,
-                           base=bases[policies[initial_config].union_sync], routing=args.routing,
+                           base=bases[layout_key(initial_config)], routing=args.routing,
                            rms_norm=args.rms_norm, rms_eps=args.rms_eps,
                            out_dtype=getattr(torch, args.out_dtype))
         def make_mte_reference(num_tokens):
@@ -485,7 +500,7 @@ def test(local_rank, args):
             case.combine_urma = policy.combine_urma
             case.buffer = deep_gemm.SymmBuffer(
                 group, num_experts, max(num_tokens, 1) if capacity is None else capacity, num_topk,
-                hidden, intermediate_hidden, num_shared_experts=shared, base=bases[policy.union_sync])
+                hidden, intermediate_hidden, num_shared_experts=shared, base=bases[layout_key(config)])
             case.create_inputs(num_tokens)
 
         try:
@@ -511,7 +526,7 @@ def test(local_rank, args):
                     if args.rms_norm:
                         case.run_fused(use_rms_norm=False, low_latency=args.low_latency)
                     if (not args.skip_correctness and args.low_latency is None
-                            and not case.combine_urma and config[3] <= 4096):
+                            and not case.combine_urma and not case.buffer._combine_sentinel and config[3] <= 4096):
                         case.run_fused(low_latency=True)
                         case.run_fused(low_latency=False)
             finally:
@@ -526,10 +541,11 @@ def test(local_rank, args):
                           f'topk={num_topk:2} | shared={shared} | tokens={num_tokens:5} | RMSNorm={args.rms_norm}{routing_tag}')
                 prepare(case_config)
                 if local_rank == 0:
-                    print(f'{config}' + (' | Dispatch=URMA-WRITE' if dispatch_urma_write else '') + f' | Combine={policies[case_config].backend} | ', end='', flush=True)
+                    sentinel_tag = ' | Sentinel=1' if resolve_sentinel(policies[case_config]) else ''
+                    print(f'{config}' + (' | Dispatch=URMA-WRITE' if dispatch_urma_write else '') + f' | Combine={policies[case_config].backend}{sentinel_tag} | ', end='', flush=True)
                 if args.op_mode == 'no-dispatch':
                     sync_before_forward(group)
-                    rows = urma_counters.get(policies[case_config].union_sync) if case.combine_urma else None
+                    rows = urma_counters.get(layout_key(case_config)) if case.combine_urma else None
                     if rows is not None:
                         rows.fill_(-1)
                     reference = case.run_fused(low_latency=args.low_latency).clone()
@@ -635,7 +651,7 @@ def test(local_rank, args):
                             if args.measure_combine and len(measured_clocks) > 10:
                                 combine_samples.append(dict(iteration=len(measured_clocks) - 10,
                                     clock_alignment=measured_clocks[-1],
-                                    urma_rows=urma_counters[policies[case_config].union_sync].cpu().tolist()
+                                    urma_rows=urma_counters[layout_key(case_config)].cpu().tolist()
                                         if case.combine_urma else None,
                                     **collect_combine_sample(timer, rank)))
 
@@ -699,6 +715,8 @@ if __name__ == '__main__':
                         help='启用URMA WRITE Dispatch，默认关闭；原生EP64固定MTE Combine，TileXR EP16支持urma-v0')
     parser.add_argument('--dispatch-phase-dir', type=Path,
                         help='save rank-local raw URMA Dispatch phase records from a separate launch')
+    parser.add_argument('--combine-sentinel', choices=('auto', '0', '1'), default='auto',
+                        help='use barrier-free sentinel polling for LL Combine (auto: MTE on, URMA off)')
     parser.add_argument('--skip-correctness', action='store_true')
     parser.add_argument('--skip-prof', action='store_true')
     parser.add_argument('--samples-dir', type=Path, help='原生记录msprof逐launch耗时；TileXR记录逐rank功能校验与裁剪模式event样本')
@@ -761,6 +779,8 @@ if __name__ == '__main__':
             parser.error('--dispatch-urma-write uses --dispatch-phase-dir in place of the native timer')
     elif args.dispatch_phase_dir is not None:
         parser.error('--dispatch-phase-dir requires --dispatch-urma-write')
+    if args.combine_sentinel == '1' and (args.low_latency is False or args.rms_norm):
+        parser.error('--combine-sentinel=1 requires --low-latency=1 and --rms-norm=0')
     if args.rms_norm and args.rms_eps is None:
         parser.error('--rms-eps is required when --rms-norm=1')
 
