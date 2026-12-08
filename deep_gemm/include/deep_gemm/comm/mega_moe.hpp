@@ -179,7 +179,7 @@ void build_metadata(__gm__ uint8_t* buffer, uint32_t num_tokens, uint32_t rank_i
             next_epoch = previous.epoch + 1;
             if (thread_idx == 0)
                 ub_expert_send_count[kConfig.num_experts] = kConfig.combine_sentinel ? static_cast<uint32_t>(next_epoch & 1u) : 0u;
-            const bool metadata_reusable = previous.num_experts == kConfig.num_experts and
+            const bool metadata_reusable = not kConfig.combine_sentinel and previous.num_experts == kConfig.num_experts and
                 kWorkspace.src_token_metadata.offset + kConfig.num_src_indices * sizeof(uint64_t) <= previous.metadata_end;
             for (uint32_t peer_idx = dst_rank_begin + thread_idx; not metadata_reusable and peer_idx < dst_rank_end; peer_idx += kNumThreadsPerWarp) {
                 const auto peer_base = layout::SymBuffer::map(buffer, peer_idx, ub_offsets);
