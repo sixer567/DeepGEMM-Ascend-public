@@ -329,7 +329,7 @@ void build_metadata(__gm__ uint8_t* buffer, uint32_t num_tokens, uint32_t rank_i
         asc_threadfence();
         asc_syncthreads();
         if (core_idx == 0 and thread_idx == 0) {
-            *kWorkspace.dispatch_epoch.get_ptr(buffer) = next_epoch;
+            asc_stcg(kWorkspace.dispatch_epoch.get_ptr(buffer), next_epoch);
             if constexpr (not kLowLatency)
                 asc_threadfence();
         }

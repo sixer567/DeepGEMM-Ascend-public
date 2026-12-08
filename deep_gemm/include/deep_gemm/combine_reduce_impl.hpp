@@ -496,9 +496,12 @@ __aicore__ __forceinline__ void combine_reduce(__gm__ uint8_t* buffer, __gm__ rm
             for (uint32_t rtok = core_idx; rtok < prev_reset_tokens; rtok += kNumAICores) {
                 const auto gm_tok0 = reinterpret_cast<__gm__ uint8_t*>(
                     prev_bank_input + kConfig.get_combine_m_idx(0, rtok) * kConfig.hidden);
-                asc_copy_ub2gm_align(gm_tok0 + kSentinelMarkOffsetBytes, ub_sentinel_u8,
-                                     kTokenSentinelBlocks, kSentinelMarkBytes,
-                                     asc_store_l2_cache_mode::NOTALLOC_CLEAN, kSentinelStrideBytes, 0);
+                constexpr uint32_t kMarksPerTile = kSentinelTileBytes / kSentinelMarkBytes;
+                for (uint32_t mark_idx = 0; mark_idx < kTokenSentinelBlocks; mark_idx += kMarksPerTile) {
+                    asc_copy_ub2gm_align(gm_tok0 + kSentinelMarkOffsetBytes + mark_idx * kSentinelStrideBytes,
+                                         ub_sentinel_u8, min(kMarksPerTile, kTokenSentinelBlocks - mark_idx), kSentinelMarkBytes,
+                                         asc_store_l2_cache_mode::NOTALLOC_CLEAN, kSentinelStrideBytes, kSentinelMarkBytes);
+                }
             }
         }
     };
