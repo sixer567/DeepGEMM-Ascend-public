@@ -22,6 +22,7 @@ DYNAMIC_NAMES = [
     'AIV_COMBINE_WAIT', 'AIV_SHARED_GMM2_WAIT', 'AIV_COMBINE_ISSUE', 'AIV_REDUCE_ISSUE',
     'AIV1_SCHED_POLL',
 ]
+SENTINEL_COUNTS = ('spec_try', 'spec_hit', 'coarse_hit_full_miss')
 MAX_DYNAMIC_ITER = 8192
 N_CORE_COUNT = 96
 COUNTERS_PER_CORE = ((len(FIXED_NAMES) + len(DYNAMIC_NAMES) * MAX_DYNAMIC_ITER) * 2 + 15) // 16 * 16
@@ -163,6 +164,8 @@ def export_trace(raw, directory, rank=0, clock_alignment=None):
         out.write('],"metadata":')
         json.dump(dict(timer_protocol=TIMER_PROTOCOL_VERSION, cycles_per_us=CYCLES_PER_US,
                        origin_cycle=origin, clock_alignment=clock_alignment,
+                       sentinel={name: sum(int(raw[N_TIMING_COUNTER + lane * DYNAMIC_ITER_PER_CORE + len(DYNAMIC_NAMES) + i])
+                                           for lane in range(N_CORE_COUNT)) for i, name in enumerate(SENTINEL_COUNTS)},
                        kernel_span_us=(max(event[6] for event in events if event[3] == 'KERNEL_TIMING') -
                                        min(event[5] for event in events if event[3] == 'KERNEL_TIMING')) / CYCLES_PER_US,
                        envelopes='Thread markers carry the full interval in args.duration_us',

@@ -33,7 +33,13 @@ int main() {
     timer.annotate(AIV_DISPATCH_ISSUE, pair, 3, 2);
     timer.annotate(AIV_DISPATCH_ISSUE, MAX_TAGGED_ITER, 4, 2);
     timer.end(KERNEL_TIMING_IDX);
+    timer.count_sentinel(true, true);
+    timer.count_sentinel(true, false);
+    timer.count_sentinel(false, false);
     timer.flush();
+    assert(data[N_TIMING_COUNTER + DYNAMIC_TYPE_COUNT_ENUM] == 2);
+    assert(data[N_TIMING_COUNTER + DYNAMIC_TYPE_COUNT_ENUM + 1] == 1);
+    assert(data[N_TIMING_COUNTER + DYNAMIC_TYPE_COUNT_ENUM + 2] == 1);
     const auto gmm = 2 * (FIXED_TIMING_COUNT + AIC_GMM1_ISSUE * MAX_DYNAMIC_ITER);
     assert(data[0] < data[gmm] && data[gmm] < data[gmm + 1] && data[gmm + 1] < data[1]);
     assert(data[N_TIMING_COUNTER + AIC_GMM1_ISSUE] == 1);

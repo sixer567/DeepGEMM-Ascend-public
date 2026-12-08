@@ -10,7 +10,10 @@ template <bool Enabled>
 class PipelineTimer {
     __gm__ int64_t* data_;
     uint32_t lane_;
-    uint32_t counts_[DYNAMIC_TYPE_COUNT_ENUM]{};
+    // Sentinel counts occupy three unused words of the existing per-lane count stride.
+    enum { kSpecTry = DYNAMIC_TYPE_COUNT_ENUM, kSpecHit, kCoarseHitFullMiss, kCountEnd };
+    static_assert(kCountEnd <= DYNAMIC_ITER_PER_CORE);
+    uint32_t counts_[kCountEnd]{};
 
     __aicore__ void write(uint32_t slot, bool end) {
         asc_store_dev(data_ + lane_ * COUNTERS_PER_CORE + 2 * slot + end,
@@ -47,10 +50,15 @@ public:
             asc_store_dev(data_ + N_TIMING_COUNT_END + lane_ * TAGS_PER_CORE + family * MAX_TAGGED_ITER + index,
                           (static_cast<int64_t>(routed_tile) + 1) * 2 + (rows - 1));
     }
+    __aicore__ void count_sentinel(bool direct, bool hit) {
+        counts_[kSpecTry] += direct;
+        counts_[kSpecHit] += direct and hit;
+        counts_[kCoarseHitFullMiss] += not direct and not hit;
+    }
     __aicore__ void flush() {
         if (data_ == nullptr or lane_ >= N_CORE_COUNT)
             return;
-        for (uint32_t i = 0; i < DYNAMIC_TYPE_COUNT_ENUM; ++i)
+        for (uint32_t i = 0; i < kCountEnd; ++i)
             asc_store_dev(data_ + N_TIMING_COUNTER + lane_ * DYNAMIC_ITER_PER_CORE + i,
                           static_cast<int64_t>(counts_[i]));
         // 主机在 kernel/stream 完成后读取；不为 timer 额外 drain。

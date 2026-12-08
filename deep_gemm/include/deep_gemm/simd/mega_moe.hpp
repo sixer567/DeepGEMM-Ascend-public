@@ -320,52 +320,124 @@ __simd_vf__ inline void vf_check_coarse_sentinel_u16(__ubuf__ uint16_t* marks, u
             asc_or(hi, hi, bits, all_b32);
     }
     asc_storealign_1st(results, lo);
-    asc_storealign_1st(results + 1, hi);
+    asc_storealign_1st(results, hi, int32_t{1});
 }
 
-// Test the mark in the last vector of each routed block of the actual reduce input.
-template <uint32_t kNumSentinelBlocks>
-__simd_vf__ inline void vf_check_ub_rows_sentinel_u16(__ubuf__ uint16_t* rows, uint32_t num_routed,
-                                                      __ubuf__ uint32_t* results) {
-    constexpr uint32_t kVectorLanes = sizeof(vector_uint16_t) / sizeof(uint16_t);
-    constexpr uint32_t kBlockLanes = layout::kNumBufferAlignmentBytes / sizeof(uint16_t);
-    constexpr uint32_t kMarkLane = kVectorLanes - kDataBlockBytes / sizeof(uint16_t);
-    constexpr uint32_t kUnroll = 4;
-    const auto all = asc_create_mask_b16(PAT_ALL);
-    vector_int16_t lanes;
-    vector_bool mark;
-    asc_arange(lanes, 0);
-    asc_eq_scalar(mark, lanes, int16_t(kMarkLane), all);
-    const auto empty = asc_not(all, all);
-    vector_bool hits[kUnroll] = {empty, empty, empty, empty};
-    auto ptr = rows + kBlockLanes - kVectorLanes;
-    const uint32_t blocks = num_routed * kNumSentinelBlocks;
-    for (uint32_t group = 0; group < blocks / kUnroll; ++ group) {
-        #pragma unroll
-        for (uint32_t i = 0; i < kUnroll; ++ i) {
-            vector_uint16_t values;
-            vector_bool eq;
-            asc_loadalign_postupdate(values, ptr, kBlockLanes);
-            asc_eq_scalar(eq, values, layout::kCombineSentinelU16, mark);
-            asc_or(hits[i], hits[i], eq, all);
+template <bool kHasShared, bool kCheckSentinel, typename rmsnorm_type>
+__simd_callee__ inline void combine_reduce_sentinel_step(__ubuf__ bfloat16_t* inputs, __ubuf__ rmsnorm_type*& output_ptr,
+                                                        uint32_t channel_idx, uint32_t num_routed, uint32_t num_channels,
+                                                        const vector_bfloat16_t& zero_bf16,
+                                                        vector_uint16_t& sentinel_max0, vector_uint16_t& sentinel_max1) {
+    constexpr uint32_t kNumChannelsPerVector = sizeof(vector_bfloat16_t) / sizeof(bfloat16_t);
+    const auto mask_b16 = asc_create_mask_b16(PAT_ALL);
+    const auto mask_b32 = asc_create_mask_b32(PAT_ALL);
+    vector_float sum0, sum1;
+    auto input_ptr = inputs + channel_idx;
+    if (num_routed > 0) {
+        vector_bfloat16_t first;
+        asc_loadalign_postupdate(first, input_ptr, num_channels);
+        if constexpr (kCheckSentinel)
+            asc_max(sentinel_max0, sentinel_max0, reinterpret_cast<vector_uint16_t&>(first), mask_b16);
+        asc_intlv(reinterpret_cast<vector_bfloat16_t&>(sum0), reinterpret_cast<vector_bfloat16_t&>(sum1), zero_bf16, first);
+        uint32_t input_idx = 1;
+        for (; input_idx + 1 < num_routed; input_idx += 2) {
+            vector_bfloat16_t v_a, v_b;
+            vector_float f0, f1, g0, g1;
+            asc_loadalign_postupdate(v_a, input_ptr, num_channels);
+            asc_loadalign_postupdate(v_b, input_ptr, num_channels);
+            if constexpr (kCheckSentinel) {
+                asc_max(sentinel_max1, sentinel_max1, reinterpret_cast<vector_uint16_t&>(v_a), mask_b16);
+                asc_max(sentinel_max0, sentinel_max0, reinterpret_cast<vector_uint16_t&>(v_b), mask_b16);
+            }
+            asc_intlv(reinterpret_cast<vector_bfloat16_t&>(f0), reinterpret_cast<vector_bfloat16_t&>(f1), zero_bf16, v_a);
+            asc_intlv(reinterpret_cast<vector_bfloat16_t&>(g0), reinterpret_cast<vector_bfloat16_t&>(g1), zero_bf16, v_b);
+            asc_add(sum0, sum0, f0, mask_b32);
+            asc_add(sum1, sum1, f1, mask_b32);
+            asc_add(sum0, sum0, g0, mask_b32);
+            asc_add(sum1, sum1, g1, mask_b32);
         }
+        if (input_idx < num_routed) {
+            vector_bfloat16_t value;
+            vector_float value0, value1;
+            asc_loadalign_postupdate(value, input_ptr, num_channels);
+            if constexpr (kCheckSentinel)
+                asc_max(sentinel_max1, sentinel_max1, reinterpret_cast<vector_uint16_t&>(value), mask_b16);
+            asc_intlv(reinterpret_cast<vector_bfloat16_t&>(value0), reinterpret_cast<vector_bfloat16_t&>(value1), zero_bf16, value);
+            asc_add(sum0, sum0, value0, mask_b32);
+            asc_add(sum1, sum1, value1, mask_b32);
+        }
+    } else {
+        asc_duplicate_scalar(sum0, 0.0f);
+        asc_duplicate_scalar(sum1, 0.0f);
     }
-    for (uint32_t i = 0; i < blocks % kUnroll; ++ i) {
-        vector_uint16_t values;
-        vector_bool eq;
-        asc_loadalign_postupdate(values, ptr, kBlockLanes);
-        asc_eq_scalar(eq, values, layout::kCombineSentinelU16, mark);
-        asc_or(hits[0], hits[0], eq, all);
+    if constexpr (kHasShared) {
+        vector_bfloat16_t value;
+        vector_float value0, value1;
+        asc_loadalign(value, input_ptr);
+        asc_intlv(reinterpret_cast<vector_bfloat16_t&>(value0), reinterpret_cast<vector_bfloat16_t&>(value1), zero_bf16, value);
+        asc_add(sum0, sum0, value0, mask_b32);
+        asc_add(sum1, sum1, value1, mask_b32);
     }
-    asc_or(hits[0], hits[0], hits[1], all);
-    asc_or(hits[2], hits[2], hits[3], all);
-    asc_or(hits[0], hits[0], hits[2], all);
-    asc_and(hits[0], hits[0], mark, all);
-    vector_uint16_t ones;
-    vector_uint32_t count;
-    asc_duplicate_scalar(ones, uint16_t{1});
-    asc_reduce_sum(count, ones, hits[0]);
-    asc_storealign_1st(results, count);
+    if constexpr (std::is_same_v<rmsnorm_type, bfloat16_t>) {
+        vector_bfloat16_t output0, output1;
+        asc_float2bfloat16_rn(output0, sum0, mask_b32, ASC_POSITION_EVEN);
+        asc_storealign_pack(reinterpret_cast<__ubuf__ float*>(output_ptr), reinterpret_cast<vector_float&>(output0), mask_b32);
+        output_ptr += kNumChannelsPerVector / 2;
+        asc_float2bfloat16_rn(output1, sum1, mask_b32, ASC_POSITION_EVEN);
+        asc_storealign_pack(reinterpret_cast<__ubuf__ float*>(output_ptr), reinterpret_cast<vector_float&>(output1), mask_b32);
+        output_ptr += kNumChannelsPerVector / 2;
+    } else {
+        asc_storealign_postupdate(output_ptr, sum0, kNumChannelsPerVector / 2, mask_b32);
+        asc_storealign_postupdate(output_ptr, sum1, kNumChannelsPerVector / 2, mask_b32);
+    }
+}
+
+// Each loaded routed vector feeds both the ordered FP32 sum and per-lane unsigned maxima.
+// Inspect only the u16 at the start of the final 32B in each marked block. Shared data
+// participates only in the sum. BF16 output may overwrite the first row, channel by channel.
+template <bool kHasShared, bool kCheck512BOnly = true, typename rmsnorm_type>
+__simd_vf__ inline void vf_combine_reduce_sentinel_u16(__ubuf__ bfloat16_t* inputs, __ubuf__ rmsnorm_type* output,
+                                                   uint32_t num_routed, uint32_t num_channels,
+                                                   __ubuf__ uint16_t* status, uint32_t status_idx) {
+    constexpr uint32_t kNumChannelsPerVector = sizeof(vector_bfloat16_t) / sizeof(bfloat16_t);
+    static_assert(layout::kNumBufferAlignmentBytes == 2 * sizeof(vector_bfloat16_t));
+    static_assert(sizeof(vector_bfloat16_t) % kL2SectorBytes == 0);
+    static_assert(layout::kCombineSentinelU16 == UINT16_MAX);
+    const auto mask_b16 = asc_create_mask_b16(PAT_ALL);
+    vector_bfloat16_t zero_bf16;
+    asc_duplicate_scalar(zero_bf16, 0);
+    vector_uint16_t sentinel_max0, sentinel_max1;
+    asc_duplicate_scalar(sentinel_max0, uint16_t{0});
+    asc_duplicate_scalar(sentinel_max1, uint16_t{0});
+    auto output_ptr = output;
+
+    if constexpr (kCheck512BOnly) {
+        for (uint32_t channel_idx = 0; channel_idx < num_channels; channel_idx += 2 * kNumChannelsPerVector) {
+            combine_reduce_sentinel_step<kHasShared, false>(
+                inputs, output_ptr, channel_idx, num_routed, num_channels, zero_bf16, sentinel_max0, sentinel_max1);
+            combine_reduce_sentinel_step<kHasShared, true>(
+                inputs, output_ptr, channel_idx + kNumChannelsPerVector, num_routed, num_channels, zero_bf16, sentinel_max0, sentinel_max1);
+        }
+    } else {
+        for (uint32_t channel_idx = 0; channel_idx < num_channels; channel_idx += kNumChannelsPerVector)
+            combine_reduce_sentinel_step<kHasShared, true>(
+                inputs, output_ptr, channel_idx, num_routed, num_channels, zero_bf16, sentinel_max0, sentinel_max1);
+    }
+    asc_max(sentinel_max0, sentinel_max0, sentinel_max1, mask_b16);
+    constexpr uint16_t kBlockLanes = (kCheck512BOnly ? sizeof(vector_uint16_t) : kL2SectorBytes) / sizeof(uint16_t);
+    constexpr uint16_t kMarkLane = kBlockLanes - kDataBlockBytes / sizeof(uint16_t);
+    vector_int16_t lanes;
+    asc_arange(lanes, 0);
+    auto& lane_indices = reinterpret_cast<vector_uint16_t&>(lanes);
+    if constexpr (not kCheck512BOnly) {
+        vector_uint16_t low_bits;
+        asc_duplicate_scalar(low_bits, uint16_t{kBlockLanes - 1});
+        asc_and(lane_indices, lane_indices, low_bits, mask_b16);
+    }
+    vector_bool mark;
+    asc_eq_scalar(mark, lane_indices, kMarkLane, mask_b16);
+    asc_reduce_max(sentinel_max0, sentinel_max0, mark);
+    asc_storealign_1st(status, sentinel_max0, static_cast<int32_t>(status_idx));
 }
 
 } // namespace deep_gemm::mega_moe
