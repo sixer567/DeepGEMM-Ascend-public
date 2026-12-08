@@ -108,6 +108,7 @@ constexpr PipeEvent<PIPE_MTE2, PIPE_V> kSentinelProbeFull{4};
 constexpr PipeEvent<PIPE_MTE3, PIPE_MTE2> kSentinelProbeEmpty{4};
 constexpr PipeEvent<PIPE_V, PIPE_MTE3> kSentinelTileReady{4};
 constexpr PipeEvent<PIPE_MTE3, PIPE_V> kSentinelTileEmpty{4};
+constexpr PipeEvent<PIPE_FIX, PIPE_S> kSharedFixDone{0};
 // Both AIVs notify AIC when their local workspace reads have retired
 constexpr uint32_t kCleanupReadyID = 4;
 
@@ -128,7 +129,7 @@ template <const auto& kWorkspace>
 __aicore__ constexpr uint32_t sentinel_scratch_bytes() {
     if constexpr (not kWorkspace.config.combine_sentinel)
         return 0;
-    return kSentinelTileBytes + kSentinelResultBytes;
+    return kWorkspace.config.hidden * static_cast<uint32_t>(sizeof(bfloat16_t)) + kSentinelResultBytes;
 }
 
 // CANN 9.2 forwards mode 12 but does not name write-through-share in its C API enum
@@ -276,7 +277,6 @@ __aicore__ inline bool advance_combine_reduce(__gm__ uint8_t* buffer, __gm__ rms
             constexpr uint32_t kRoutedMask = (1u << kConfig.num_topk) - 1u;
             static_assert(kRowBytes % kSentinelStrideBytes == 0 and kSentinelMarkBytes <= kSentinelTileBytes);
             static_assert(kProbeBatchTokens * kConfig.num_topk <= kSentinelResultBytes / sizeof(uint32_t));
-            const auto ub_sentinel_u8 = reinterpret_cast<__ubuf__ uint8_t*>(ub_sentinel_tile);
             const auto res_ptr = reinterpret_cast<__ubuf__ volatile uint32_t*>(ub_check_results);
             auto* poll = slots;
             // 0 = batched MTE2 flag-only probe (out-of-order pending), 2 = steady fused reduce+sentinel
@@ -286,27 +286,12 @@ __aicore__ inline bool advance_combine_reduce(__gm__ uint8_t* buffer, __gm__ rms
                 for (uint32_t r = 0; r < poll->reset_count; ++ r) {
                     const uint32_t rtok = poll->reset_toks[r];
                     uint32_t rmask = poll->reset_masks[r];
-                    if constexpr (kConfig.num_topk >= 2) {
-                        if (rmask == kRoutedMask) {
-                            const auto gm_row0 = reinterpret_cast<__gm__ uint8_t*>(
-                                combine_input + kConfig.get_combine_m_idx(0, rtok) * kConfig.hidden);
-                            asc_set_ub2gm_loop_size(kConfig.num_topk, 1);
-                            asc_set_ub2gm_loop1_stride(0, static_cast<uint64_t>(kConfig.num_max_tokens_per_rank) * kRowBytes);
-                            asc_copy_ub2gm_align(gm_row0 + kSentinelMarkOffsetBytes, ub_sentinel_u8,
-                                                 kNumSentinelBlocks, kSentinelMarkBytes,
-                                                 asc_store_l2_cache_mode::NOTALLOC_CLEAN, kSentinelStrideBytes, 0);
-                            asc_set_ub2gm_loop_size(1, 1);
-                            continue;
-                        }
-                    }
                     while (rmask != 0) {
                         const uint32_t i = static_cast<uint32_t>(asc_ffz(~static_cast<uint64_t>(rmask)));
                         rmask &= rmask - 1u;
-                        const auto gm_row = reinterpret_cast<__gm__ uint8_t*>(
-                            combine_input + kConfig.get_combine_m_idx(i, rtok) * kConfig.hidden);
-                        asc_copy_ub2gm_align(gm_row + kSentinelMarkOffsetBytes, ub_sentinel_u8,
-                                             kNumSentinelBlocks, kSentinelMarkBytes,
-                                             asc_store_l2_cache_mode::NOTALLOC_CLEAN, kSentinelStrideBytes, 0);
+                        copy_ub_to_gm(combine_input + kConfig.get_combine_m_idx(i, rtok) * kConfig.hidden,
+                                      ub_sentinel_tile, 1, kConfig.hidden, kRowBytes,
+                                      asc_store_l2_cache_mode::NOTALLOC_CLEAN);
                     }
                 }
                 poll->reset_count = 0;
@@ -449,18 +434,17 @@ __aicore__ inline bool advance_combine_reduce(__gm__ uint8_t* buffer, __gm__ rms
                     continue;
                 }
 
-                // Dispatch all ready tokens in descending index order so swap-with-last keeps lower indices valid
+                // Dispatch all ready tokens in descending index order; verify full UB rows during fused reduce
                 uint32_t num_ready = 0;
                 for (uint32_t b = batch; b -- > 0;) {
                     if ((ready_mask & (1u << b)) == 0)
                         continue;
-                    ++ num_ready;
                     const uint32_t idx = start + b;
                     const uint32_t tok = poll->pending[idx].tok;
                     const uint32_t valid = poll->pending[idx].valid;
                     const uint32_t routed_valid = valid & kRoutedMask;
+                    const uint32_t num_routed = static_cast<uint32_t>(asc_popc(routed_valid));
                     const uint32_t s = stage_idx;
-                    stage_idx = (s + 1) % kPreloadStages;
                     wait<PIPE_MTE3, PIPE_MTE2>(kReduceEmpty, s);
                     if (routed_valid == kRoutedMask) {
                         copy_gm_to_ub(ub_reduce_inputs[s].ptr(),
@@ -481,14 +465,40 @@ __aicore__ inline bool advance_combine_reduce(__gm__ uint8_t* buffer, __gm__ rms
                         }
                     }
                     if constexpr (kHasSharedExperts) {
-                        copy_gm_to_ub(ub_reduce_inputs[s].ptr() + static_cast<uint32_t>(asc_popc(routed_valid)) * kConfig.hidden,
+                        copy_gm_to_ub(ub_reduce_inputs[s].ptr() + num_routed * kConfig.hidden,
                                       combine_input + kConfig.get_combine_m_idx(kConfig.num_topk, tok) * kConfig.hidden,
                                       1, kConfig.hidden, kRowBytes, asc_load_l2_cache_mode::NOTALLOC_DROP);
                     }
-                    emit_chunk(s, tok, 0, static_cast<uint32_t>(asc_popc(valid)), kConfig.hidden, true);
-                    queue_reset(tok, routed_valid);
-                    poll->pending[idx] = poll->pending[-- poll->pending_count];
-                    -- state.num_remaining_tokens;
+                    notify<PIPE_MTE2, PIPE_V>(kReduceFull, s);
+                    wait<PIPE_MTE2, PIPE_V>(kReduceFull, s);
+                    {
+                        TimerScope<kTimer> trace(timer, AIV_REDUCE_ISSUE);
+                        const auto ub_inputs = ub_reduce_inputs[s].ptr();
+                        __ubuf__ rmsnorm_type* ub_output;
+                        if constexpr (std::is_same_v<rmsnorm_type, float>)
+                            ub_output = reinterpret_cast<__ubuf__ rmsnorm_type*>(ub_inputs + kNumInputs * num_chunk_channels);
+                        else
+                            ub_output = reinterpret_cast<__ubuf__ rmsnorm_type*>(ub_inputs);
+                        vf_combine_reduce_sentinel<kConfig.hidden, kSentinelStrideBytes, kSentinelMarkBytes, kHasSharedExperts>(
+                            ub_inputs, ub_output, num_routed, ub_check_results, layout::kCombineSentinelU32);
+                        notify<PIPE_V, PIPE_S>(kSentinelCheckDone);
+                        wait<PIPE_V, PIPE_S>(kSentinelCheckDone);
+                        if (res_ptr[0] == 0) {
+                            notify<PIPE_V, PIPE_MTE3>(kReduceOutputFull, s);
+                            wait<PIPE_V, PIPE_MTE3>(kReduceOutputFull, s);
+                            copy_ub_to_gm(output + static_cast<uint64_t>(tok) * kConfig.hidden, ub_output, 1,
+                                          kConfig.hidden, kConfig.hidden * sizeof(rmsnorm_type),
+                                          asc_store_l2_cache_mode::NORMAL_FIRST_VICTIM);
+                            notify<PIPE_MTE3, PIPE_MTE2>(kReduceEmpty, s);
+                            queue_reset(tok, routed_valid);
+                            poll->pending[idx] = poll->pending[-- poll->pending_count];
+                            -- state.num_remaining_tokens;
+                            stage_idx = (s + 1) % kPreloadStages;
+                            ++ num_ready;
+                            continue;
+                        }
+                    }
+                    notify<PIPE_MTE3, PIPE_MTE2>(kReduceEmpty, s);
                 }
                 poll->probe_cursor = 0;
                 if (num_ready == batch and state.num_remaining_tokens > 0)
@@ -509,7 +519,6 @@ __aicore__ inline bool advance_combine_reduce(__gm__ uint8_t* buffer, __gm__ rms
             static_assert(kRowBytes % kSentinelStrideBytes == 0 and kSentinelMarkBytes <= kSentinelTileBytes);
             static_assert(kConfig.num_topk + 1 <= kSentinelResultBytes / sizeof(uint32_t));
             const auto combine_input_u64 = reinterpret_cast<__gm__ uint64_t*>(combine_input);
-            const auto ub_sentinel_u8 = reinterpret_cast<__ubuf__ uint8_t*>(ub_sentinel_tile);
             // 0 = probe, 1 = streaming (non-destructive check), 2 = steady fused reduce+check
             uint8_t& mode = *sentinel_mode;
 
@@ -720,27 +729,12 @@ __aicore__ inline bool advance_combine_reduce(__gm__ uint8_t* buffer, __gm__ rms
                         emit_chunk(check_s, tok, 0, static_cast<uint32_t>(asc_popc(slot.valid)), kConfig.hidden, not had_loaded);
                         slot.tok = ~0u, -- state.num_remaining_tokens;
                     }
-                    if constexpr (kConfig.num_topk >= 2) {
-                        if (reset_mask == kRoutedMask) {
-                            const auto gm_row0 = reinterpret_cast<__gm__ uint8_t*>(
-                                combine_input + kConfig.get_combine_m_idx(0, tok) * kConfig.hidden);
-                            asc_set_ub2gm_loop_size(kConfig.num_topk, 1);
-                            asc_set_ub2gm_loop1_stride(0, static_cast<uint64_t>(kConfig.num_max_tokens_per_rank) * kRowBytes);
-                            asc_copy_ub2gm_align(gm_row0 + kSentinelMarkOffsetBytes, ub_sentinel_u8,
-                                                 kNumSentinelBlocks, kSentinelMarkBytes,
-                                                 asc_store_l2_cache_mode::NOTALLOC_CLEAN, kSentinelStrideBytes, 0);
-                            asc_set_ub2gm_loop_size(1, 1);
-                            reset_mask = 0;
-                        }
-                    }
                     while (reset_mask != 0) {
                         const uint32_t i = static_cast<uint32_t>(asc_ffz(~static_cast<uint64_t>(reset_mask)));
                         reset_mask &= reset_mask - 1u;
-                        const auto gm_row = reinterpret_cast<__gm__ uint8_t*>(
-                            combine_input + kConfig.get_combine_m_idx(i, tok) * kConfig.hidden);
-                        asc_copy_ub2gm_align(gm_row + kSentinelMarkOffsetBytes, ub_sentinel_u8,
-                                             kNumSentinelBlocks, kSentinelMarkBytes,
-                                             asc_store_l2_cache_mode::NOTALLOC_CLEAN, kSentinelStrideBytes, 0);
+                        copy_ub_to_gm(combine_input + kConfig.get_combine_m_idx(i, tok) * kConfig.hidden,
+                                      ub_sentinel_tile, 1, kConfig.hidden, kRowBytes,
+                                      asc_store_l2_cache_mode::NOTALLOC_CLEAN);
                     }
                     stage_idx = (check_s + 1) % kPreloadStages;
                     active = true;
@@ -882,7 +876,7 @@ __aicore__ __forceinline__ void combine_reduce(__gm__ uint8_t* buffer, __gm__ rm
     if constexpr (kConfig.combine_sentinel) {
         constexpr uint32_t kSentinelTileAddr = UBSizeBytes - kSentinelScratchBytes;
         constexpr uint32_t kSentinelResultAddr = UBSizeBytes - kSentinelResultBytes;
-        constexpr uint32_t kSentinelTileU32s = kSentinelTileBytes / sizeof(uint32_t);
+        constexpr uint32_t kSentinelTileU32s = (kConfig.hidden * sizeof(bfloat16_t)) / sizeof(uint32_t);
         ub_sentinel_tile = ub_ptr<bfloat16_t>(1, 1, kSentinelTileAddr).ptr();
         ub_check_results = ub_ptr<uint32_t>(1, 1, kSentinelResultAddr).ptr();
         if (reduce.num_remaining_tokens > 0) {
@@ -1377,10 +1371,18 @@ __aicore__ inline void aic_gemm_pipeline(__gm__ uint8_t* buffer, uint32_t num_to
                                 const uint64_t output_m_idx = is_shared ?
                                     kConfig.get_combine_m_idx(kConfig.num_topk, static_cast<uint64_t>(pool_block_idx) * BLOCK_M) :
                                     kConfig.get_ring_m_idx(pool_block_idx);
-                                copy_l0c_to_gm(output_base + output_m_idx * kConfig.hidden + n_block_idx * BLOCK_N + n_idx, l0c_mad, valid_m, MAD_N, kConfig.hidden, asc_store_l2_cache_mode::NORMAL_FIRST_VICTIM);
+                                copy_l0c_to_gm(output_base + output_m_idx * kConfig.hidden + n_block_idx * BLOCK_N + n_idx, l0c_mad, valid_m, MAD_N, kConfig.hidden, asc_store_l2_cache_mode::NOTALLOC_CLEAN);
                             }
-                            if (n_idx + MAD_N == BLOCK_N)
-                                notify_intra_block<PIPE_FIX, 1>(is_linear1 ? kLinear1Full : kLinear2Full, fix_stage_idx);
+                            if (n_idx + MAD_N == BLOCK_N) {
+                                if (not is_linear1) {
+                                    notify<PIPE_FIX, PIPE_S>(kSharedFixDone);
+                                    wait<PIPE_FIX, PIPE_S>(kSharedFixDone);
+                                    asc_sync_data_barrier(DSB_DDR);
+                                    notify_intra_block<PIPE_S, 1>(kLinear2Full, fix_stage_idx);
+                                } else {
+                                    notify_intra_block<PIPE_FIX, 1>(kLinear1Full, fix_stage_idx);
+                                }
+                            }
                         }
                     }
                     wait_before_l0a_load = BLOCK_N == MAD_N;

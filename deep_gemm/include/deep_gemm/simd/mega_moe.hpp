@@ -260,9 +260,8 @@ __simd_vf__ inline void vf_fill_u32(__ubuf__ uint32_t* dst, uint32_t value) {
     const auto mask_b32 = asc_create_mask_b32(PAT_ALL);
     vector_uint32_t v;
     asc_duplicate_scalar(v, value);
-    #pragma unroll
     for (uint32_t i = 0; i < kNumU32s; i += kElemsPerVec)
-        asc_storealign(dst + i, v, mask_b32);
+        asc_storealign_postupdate(dst, v, kElemsPerVec, mask_b32);
 }
 
 // Check whether any trailing kMarkU32s sentinel mark in each kStrideU32s block across num_rows contiguous
@@ -348,66 +347,52 @@ __simd_vf__ inline void vf_combine_reduce_sentinel(__ubuf__ bfloat16_t* inputs, 
                                                    uint32_t num_routed, __ubuf__ uint32_t* out_sentinel_count,
                                                    uint32_t sentinel_u32) {
     constexpr uint32_t kNumChannelsPerVector = sizeof(vector_bfloat16_t) / sizeof(bfloat16_t);
-    constexpr uint32_t kStrideElems = kStrideBytes / sizeof(bfloat16_t);
-    constexpr uint32_t kStrideVecs = kStrideElems / kNumChannelsPerVector;
-    constexpr uint32_t kElemsPerU32Vec = sizeof(vector_uint32_t) / sizeof(uint32_t);
-    constexpr uint32_t kMarkU32s = kMarkBytes / sizeof(uint32_t);
-    static_assert(kHidden % kStrideElems == 0 and kStrideElems % kNumChannelsPerVector == 0);
-    static_assert(kMarkU32s > 0 and kMarkU32s <= kElemsPerU32Vec);
+    static_assert(kHidden % kNumChannelsPerVector == 0);
     const auto mask_b32 = asc_create_mask_b32(PAT_ALL);
     vector_bfloat16_t zero_bf16;
     asc_duplicate_scalar(zero_bf16, static_cast<bfloat16_t>(0.0f));
-    vector_int32_t lanes;
-    vector_bool tail_mask;
-    asc_arange(lanes, 0);
-    asc_ge_scalar(tail_mask, reinterpret_cast<vector_uint32_t&>(lanes), kElemsPerU32Vec - kMarkU32s, mask_b32);
     vector_uint32_t ones, hits;
     asc_duplicate_scalar(ones, uint32_t{1});
     asc_duplicate_scalar(hits, uint32_t{0});
     auto output_ptr = output;
-    for (uint32_t channel_idx = 0; channel_idx < kHidden; channel_idx += kStrideElems) {
-        #pragma unroll
-        for (uint32_t v = 0; v < kStrideVecs; ++ v) {
-            vector_float sum0, sum1;
-            asc_duplicate_scalar(sum0, 0.0f);
-            asc_duplicate_scalar(sum1, 0.0f);
-            auto input_ptr = inputs + channel_idx + v * kNumChannelsPerVector;
-            for (uint32_t input_idx = 0; input_idx < num_routed; ++ input_idx) {
-                vector_bfloat16_t value;
-                vector_float value0, value1;
-                asc_loadalign_postupdate(value, input_ptr, kHidden);
-                if (v == kStrideVecs - 1) {
-                    vector_bool eq;
-                    asc_eq_scalar(eq, reinterpret_cast<vector_uint32_t&>(value), sentinel_u32, tail_mask);
-                    asc_select(hits, ones, hits, eq);
-                }
-                asc_intlv(reinterpret_cast<vector_bfloat16_t&>(value0), reinterpret_cast<vector_bfloat16_t&>(value1), zero_bf16, value);
-                asc_add(sum0, sum0, value0, mask_b32);
-                asc_add(sum1, sum1, value1, mask_b32);
-            }
-            if constexpr (kHasShared) {
-                vector_bfloat16_t value;
-                vector_float value0, value1;
-                asc_loadalign(value, input_ptr);
-                asc_intlv(reinterpret_cast<vector_bfloat16_t&>(value0), reinterpret_cast<vector_bfloat16_t&>(value1), zero_bf16, value);
-                asc_add(sum0, sum0, value0, mask_b32);
-                asc_add(sum1, sum1, value1, mask_b32);
-            }
-            if constexpr (std::is_same_v<rmsnorm_type, bfloat16_t>) {
-                vector_bfloat16_t output0, output1;
-                asc_float2bfloat16_rn(output0, sum0, mask_b32, ASC_POSITION_EVEN);
-                asc_storealign_pack(reinterpret_cast<__ubuf__ float*>(output_ptr), reinterpret_cast<vector_float&>(output0), mask_b32);
-                output_ptr += kNumChannelsPerVector / 2;
-                asc_float2bfloat16_rn(output1, sum1, mask_b32, ASC_POSITION_EVEN);
-                asc_storealign_pack(reinterpret_cast<__ubuf__ float*>(output_ptr), reinterpret_cast<vector_float&>(output1), mask_b32);
-                output_ptr += kNumChannelsPerVector / 2;
-            } else {
-                asc_storealign_postupdate(output_ptr, sum0, kNumChannelsPerVector / 2, mask_b32);
-                asc_storealign_postupdate(output_ptr, sum1, kNumChannelsPerVector / 2, mask_b32);
-            }
+    for (uint32_t channel_idx = 0; channel_idx < kHidden; channel_idx += kNumChannelsPerVector) {
+        vector_float sum0, sum1;
+        asc_duplicate_scalar(sum0, 0.0f);
+        asc_duplicate_scalar(sum1, 0.0f);
+        auto input_ptr = inputs + channel_idx;
+        for (uint32_t input_idx = 0; input_idx < num_routed; ++ input_idx) {
+            vector_bfloat16_t value;
+            vector_float value0, value1;
+            asc_loadalign_postupdate(value, input_ptr, kHidden);
+            vector_bool eq;
+            asc_eq_scalar(eq, reinterpret_cast<vector_uint32_t&>(value), sentinel_u32, mask_b32);
+            asc_select(hits, ones, hits, eq);
+            asc_intlv(reinterpret_cast<vector_bfloat16_t&>(value0), reinterpret_cast<vector_bfloat16_t&>(value1), zero_bf16, value);
+            asc_add(sum0, sum0, value0, mask_b32);
+            asc_add(sum1, sum1, value1, mask_b32);
+        }
+        if constexpr (kHasShared) {
+            vector_bfloat16_t value;
+            vector_float value0, value1;
+            asc_loadalign(value, input_ptr);
+            asc_intlv(reinterpret_cast<vector_bfloat16_t&>(value0), reinterpret_cast<vector_bfloat16_t&>(value1), zero_bf16, value);
+            asc_add(sum0, sum0, value0, mask_b32);
+            asc_add(sum1, sum1, value1, mask_b32);
+        }
+        if constexpr (std::is_same_v<rmsnorm_type, bfloat16_t>) {
+            vector_bfloat16_t output0, output1;
+            asc_float2bfloat16_rn(output0, sum0, mask_b32, ASC_POSITION_EVEN);
+            asc_storealign_pack(reinterpret_cast<__ubuf__ float*>(output_ptr), reinterpret_cast<vector_float&>(output0), mask_b32);
+            output_ptr += kNumChannelsPerVector / 2;
+            asc_float2bfloat16_rn(output1, sum1, mask_b32, ASC_POSITION_EVEN);
+            asc_storealign_pack(reinterpret_cast<__ubuf__ float*>(output_ptr), reinterpret_cast<vector_float&>(output1), mask_b32);
+            output_ptr += kNumChannelsPerVector / 2;
+        } else {
+            asc_storealign_postupdate(output_ptr, sum0, kNumChannelsPerVector / 2, mask_b32);
+            asc_storealign_postupdate(output_ptr, sum1, kNumChannelsPerVector / 2, mask_b32);
         }
     }
-    asc_reduce_sum(hits, hits, tail_mask);
+    asc_reduce_sum(hits, hits, mask_b32);
     asc_storealign_1st(out_sentinel_count, hits);
 }
 
@@ -453,7 +438,7 @@ __simd_vf__ inline void vf_check_packed_sentinel_marks(__ubuf__ uint32_t* marks,
             asc_loadalign(val, ptr + kFullVecs * kElemsPerVec);
             asc_eq_scalar(eq, val, sentinel_u32, tail_mask);
             asc_select(tail_hits, ones, tail_hits, eq);
-            asc_or(hits, hits, tail_hits, tail_mask);
+            asc_or(hits, hits, tail_hits, mask_b32);
         }
         if constexpr (kFullVecs > 0)
             asc_reduce_sum(hits, hits, mask_b32);
