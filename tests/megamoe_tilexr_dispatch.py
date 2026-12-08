@@ -6,7 +6,7 @@ import os
 
 
 class DispatchDomain:
-    def __init__(self, group, prefix, include, config, domain, combine_urma, *, clock_align=False, lead_us=200000):
+    def __init__(self, group, prefix, include, config, domain, combine_urma, *, combine_sentinel=False, clock_align=False, lead_us=200000):
         import deep_gemm
         import torch
         self.comm = ct.c_void_p()
@@ -15,13 +15,14 @@ class DispatchDomain:
         self.library.TileXRCommInitRankWithSharedQpDomain.argtypes = [ct.c_int, ct.c_int, ct.c_int, ct.POINTER(ct.c_void_p)]
         self.group, self.handle = group, None
         self.combine_urma = combine_urma
+        self.combine_sentinel = combine_sentinel
         self.descriptors = self.channels = None
         self.combine_descriptors = None
         self.clock = self.mailboxes = None
         self._closed = False
         e, t, k, h, i, shared = config
         self.bytes, self.slice_inputs = deep_gemm._C.get_symm_buffer_size_for_mega_moe(
-            group.size(), e, t, k, h, i, 'fp8xfp4', 'swiglu', shared, 0, True)
+            group.size(), e, t, k, h, i, 'fp8xfp4', 'swiglu', shared, 0, True, combine_sentinel)
         sector = deep_gemm._C._clock_align_mailbox_bytes
         mailbox_offset = (self.bytes + sector - 1) // sector * sector
         mailbox_bytes = group.size() * sector
@@ -41,6 +42,7 @@ class DispatchDomain:
                 group.rank(), bridge['peers'], self.bytes, self.channels.data_ptr(), str(include),
                 self.combine_descriptors.data_ptr() if combine_urma else 0)
             self.buffer = self.handle.buffer
+            self.views = self.slice_inputs(self.handle)
             if clock_align:
                 from deep_gemm.mega.clock_align import ClockAlign
                 self.mailboxes = deep_gemm._C._tilexr_clock_mailboxes(self.handle, mailbox_offset, mailbox_bytes)
@@ -57,6 +59,7 @@ class DispatchDomain:
         import torch
         torch.npu.synchronize()
         self.clock = self.mailboxes = None
+        self.views = None
         self.handle = None
         self.buffer = None
         self.descriptors = self.channels = None
@@ -104,8 +107,9 @@ def test(local_rank, args):
     records = []
     try:
         for index, original in enumerate(args.configs):
-            from megamoe_tilexr import dispatch_combine_policy
+            from megamoe_tilexr import dispatch_combine_policy, dispatch_sentinel_policy
             combine_urma = dispatch_combine_policy(args, original, world)
+            combine_sentinel = dispatch_sentinel_policy(args)
             (h, i), e, k, tokens, shared, capacity, clamp = original
             capacity = max(tokens, 1) if capacity is None else capacity
             weights = deep_gemm.transform_weights_for_mega_moe(
@@ -117,10 +121,10 @@ def test(local_rank, args):
                     make_npu_fp8((2 * shared * i, h), 24000), make_npu_fp8((h, shared * i), 25000))
             with DispatchDomain(group, args.tilexr_install, args.tilexr_source / 'include',
                                 (e, capacity, k, h, i, shared), args.tilexr_domain + index, combine_urma,
-                                clock_align=args.clock_align, lead_us=args.clock_align_lead_us) as domain:
+                                combine_sentinel=combine_sentinel, clock_align=args.clock_align, lead_us=args.clock_align_lead_us) as domain:
                 from megamoe_tilexr_timing import TileXRTiming
                 timing = TileXRTiming(domain, args, rank, (e, capacity, k, h, i, shared, clamp), weights, shared_weights, tokens)
-                views = domain.slice_inputs(domain.handle)
+                views = domain.views
                 stats = torch.zeros(e // world, dtype=torch.int32, device='npu')
                 reference_stats = torch.zeros_like(stats)
                 counts = torch.zeros(e, dtype=torch.int32)
@@ -144,7 +148,8 @@ def test(local_rank, args):
                         expected = torch.empty_like(y)
                         deep_gemm._C.fp8_fp4_mega_moe(expected, *weights, *shared_weights, reference_stats, domain.handle,
                             domain.handle.buffer_ptrs, rank, capacity, e, k, h, i, shared,
-                            (1, 1, 32), 'swiglu', clamp, True, None, None, True, None, False, 0, None, False, None)
+                            (1, 1, 32), 'swiglu', clamp, True, None, None, True, None, False, 0, None, False, None,
+                            'full', combine_sentinel)
                         torch.npu.synchronize()
                         torch.testing.assert_close(actual, expected.cpu(), rtol=0, atol=0)
                         assert min(sent_rows) >= 0
@@ -168,14 +173,14 @@ def test(local_rank, args):
             if mode_records:
                 record = dict(rank=rank, world_size=world, tokens_per_rank=tokens, op_mode=args.op_mode,
                     dispatch='tilexr-udma-write', combine='tilexr-urma-v0' if combine_urma else 'mte',
-                    rounds=args.tilexr_rounds, samples=mode_records, correctness='PASS', cleanup_completed=True)
+                    combine_sentinel=combine_sentinel, rounds=args.tilexr_rounds, samples=mode_records, correctness='PASS', cleanup_completed=True)
                 record.update(instrumentation)
                 records.append(record)
                 print(json.dumps(record), flush=True)
                 continue
             record = dict(rank=rank, world_size=world, tokens_per_rank=tokens, op_mode='full',
                           dispatch='tilexr-udma-write', combine='tilexr-urma-v0' if combine_urma else 'mte', rounds=args.tilexr_rounds,
-                          mte_combine_reference='PASS' if combine_urma else 'NOT_RUN', urma_rows=sent_rows,
+                          combine_sentinel=combine_sentinel, mte_combine_reference='PASS' if combine_urma else 'NOT_RUN', urma_rows=sent_rows,
                           finite_output='PASS', repeated_output='PASS', expert_counts='PASS', cleanup_completed=True)
             record.update(instrumentation)
             records.append(record)

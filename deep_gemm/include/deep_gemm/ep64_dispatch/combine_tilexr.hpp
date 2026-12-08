@@ -14,6 +14,19 @@ struct State {
     uint32_t head, committed_head, start_head, completions, completed, sq_depth, cq_depth;
 };
 
+struct PendingCompletion {
+    __gm__ TileXR::UDMAInfo* info;
+    uint32_t peer, qp, target;
+    bool pending;
+
+    __aicore__ void drain() const {
+        if (pending) {
+            const auto status = TileXR::UDMAPollCQ(info, peer, qp, target);
+            assert(status == 0);
+        }
+    }
+};
+
 class Jetty {
     __gm__ TileXRChannel* peers_;
     __gm__ TileXR::UDMAInfo* info_;
@@ -88,6 +101,10 @@ public:
             state->completed = state->completions;
         }
         return state->completed;
+    }
+    __aicore__ PendingCompletion snapshot_completion() const {
+        return {info_, rank_ == 0 ? 1u : 0u, qp_, state->completions,
+                state->completed != state->completions};
     }
     __aicore__ void close() { wait<PIPE_MTE3, PIPE_S>(kWqeDone); }
 };
