@@ -133,7 +133,10 @@ struct Config {
     uint32_t num_topk;
     uint32_t hidden;
     uint32_t intermediate_hidden;
+    bool combine_sentinel = false;
 
+    const uint32_t num_combine_banks = 1u;
+    const uint64_t num_routed_combine_rows = static_cast<uint64_t>(num_max_tokens_per_rank) * num_topk;
     const uint32_t shared_intermediate_hidden = num_shared_experts * intermediate_hidden;
     const uint32_t num_input_sf_pairs = hidden / MX_SF_DIVISOR;
 
@@ -419,7 +422,8 @@ public:
 
     // One BF16 slot per route, plus one combined shared slot
     Buffer<bf16_t> combine_input{
-        next_offset, static_cast<uint64_t>(config.num_topk + (config.num_shared_experts > 0)) * config.num_max_tokens_per_rank * config.hidden,
+        next_offset, (config.num_combine_banks * config.num_routed_combine_rows +
+                      (config.num_shared_experts > 0 ? config.num_max_tokens_per_rank : 0u)) * config.hidden,
         kNumBufferAlignmentBytes};
 
     // Shared Linear2 inputs; Linear1 reads original tokens

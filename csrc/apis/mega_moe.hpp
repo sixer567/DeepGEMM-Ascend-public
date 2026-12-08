@@ -60,7 +60,7 @@ static ep64_dispatch::layout::Workspace get_dispatch_workspace(const layout::Con
                    config.pod_union_sync == layout::PodUnionSync::kOff,
                    "Dispatch URMA requires EP16/64 and POD Union disabled");
     return {{config.num_ranks, config.num_experts, config.num_shared_experts, config.num_max_tokens_per_rank,
-             config.num_topk, config.hidden, config.intermediate_hidden}, num_max_progress_blocks,
+             config.num_topk, config.hidden, config.intermediate_hidden, config.combine_sentinel}, num_max_progress_blocks,
             /*batched=*/false, /*peer_owner=*/true, /*window=*/2, /*route_cache=*/true,
             /*first_block=*/false, /*reclaim=*/false, /*direct_first_x=*/false,
             /*post_only=*/true, /*first_block_mte=*/true, /*merge_payload=*/true, /*expert_segments=*/true,
@@ -145,11 +145,14 @@ struct SymmBuffer {
     }
 
     ep64_dispatch::layout::Workspace get_dispatch_workspace(const layout::Config& config) {
+        DJ_HOST_ASSERT(num_max_progress_blocks == 0 or combine_sentinel == config.combine_sentinel,
+                       "Combine sentinel mode must match the registered Dispatch buffer layout");
         const auto workspace = mega_moe::get_dispatch_workspace(config, num_max_progress_blocks);
         DJ_HOST_ASSERT(workspace.num_max_progress_blocks >= workspace.config.get_num_max_progress_blocks(),
                        "The view requires more progress blocks than its base reserves");
         DJ_HOST_ASSERT(buffer.nbytes() >= workspace.num_aligned_bytes);
         num_max_progress_blocks = workspace.num_max_progress_blocks;
+        combine_sentinel = config.combine_sentinel;
         return workspace;
     }
 
@@ -174,7 +177,8 @@ static auto get_symm_buffer_size_for_mega_moe(
     const std::string& activation, uint32_t num_shared_experts = 0, uint32_t pod_union_sync = 0,
     bool dispatch_urma_write = false, bool combine_sentinel = false) {
     DJ_HOST_ASSERT(mma_type == "fp8xfp4" and activation == "swiglu");
-    DJ_HOST_ASSERT(not (dispatch_urma_write and combine_sentinel), "Sentinel Combine requires the native Combine kernel");
+    DJ_HOST_ASSERT(not (dispatch_urma_write and combine_sentinel) or num_ranks == 16,
+                   "Dispatch URMA with Sentinel Combine requires TileXR EP16");
     const auto workspace = get_workspace(num_ranks, num_experts, num_max_tokens_per_rank, num_topk,
                                          hidden, intermediate_hidden, num_shared_experts, pod_union_sync, combine_sentinel);
     const auto slice_workspace = [](const auto& workspace, const torch::Tensor& buffer) {
@@ -209,8 +213,20 @@ static auto get_symm_buffer_size_for_mega_moe(
     auto slice_input_buffers = [config = workspace.config, slice_workspace, dispatch_urma_write](SymmBuffer& handle) {
         DJ_HOST_ASSERT(handle.dispatch_urma_write == dispatch_urma_write,
                        "Dispatch mode must match the registered buffer layout");
-        if (dispatch_urma_write)
-            return slice_workspace(handle.get_dispatch_workspace(config), handle.buffer);
+        if (dispatch_urma_write) {
+            DJ_HOST_ASSERT(not config.combine_sentinel or handle.tilexr_channels != nullptr,
+                           "Dispatch URMA with Sentinel Combine requires TileXR");
+            const auto registered_workspace = handle.get_dispatch_workspace(config);
+            if (config.combine_sentinel) {
+                const c10::DeviceGuard guard(handle.buffer.device());
+                const auto& dispatch_config = registered_workspace.config;
+                slice_buffer(handle.buffer, registered_workspace.combine_input.offset,
+                             {static_cast<int64_t>(dispatch_config.num_combine_banks) * dispatch_config.num_topk *
+                              dispatch_config.num_max_tokens_per_rank * dispatch_config.hidden}, torch::kInt16)
+                    .fill_(static_cast<int16_t>(layout::kCombineSentinelU16));
+            }
+            return slice_workspace(registered_workspace, handle.buffer);
+        }
         const auto registered_workspace = handle.get_workspace(config);
         if (config.combine_sentinel) {
             const c10::DeviceGuard guard(handle.buffer.device());
@@ -292,8 +308,9 @@ static void fp8_fp4_mega_moe(
     const auto requested = get_workspace(num_ranks, num_experts, num_max_tokens_per_rank, num_topk,
                                          hidden, intermediate_hidden, num_shared_experts, pod_union_sync, combine_sentinel);
     const bool dispatch = handle.dispatch_urma_write;
-    DJ_HOST_ASSERT(not combine_sentinel or (not dispatch and not no_dispatch),
-                   "Sentinel Combine requires a full native launch to advance the dispatch epoch");
+    DJ_HOST_ASSERT(not combine_sentinel or (not no_dispatch and tilexr_op_mode == "full" and
+                                           (not dispatch or handle.tilexr_channels != nullptr)),
+                   "Sentinel Combine requires a full native or TileXR Dispatch launch");
     const std::vector<std::string> modes{"full", "dispatch", "combine", "no-combine", "no-dispatch", "dispatch-combine"};
     const auto mode = std::find(modes.begin(), modes.end(), tilexr_op_mode);
     TORCH_CHECK(mode != modes.end(), "Unknown TileXR op-mode");

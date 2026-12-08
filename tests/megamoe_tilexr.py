@@ -116,6 +116,8 @@ def test(local_rank, args):
 
 
 def validate(args, parser):
+    if dispatch_sentinel_policy(args) and (not args.dispatch_urma_write or args.op_mode != 'full'):
+        parser.error('TileXR sentinel requires full URMA Dispatch')
     if not args.tilexr_source or not args.tilexr_install:
         parser.error('TileXR 后端需要 --tilexr-source 和 --tilexr-install')
     policies = ('auto', 'mte', 'urma-v0') if args.dispatch_urma_write else ('auto', 'mte')
@@ -184,6 +186,11 @@ def dispatch_combine_policy(args, config, world):
     return policy.combine_urma
 
 
+def dispatch_sentinel_policy(args):
+    # EP16 keeps its original default. Enable sentinel explicitly for A/B comparisons.
+    return getattr(args, 'combine_sentinel', 'auto') == '1'
+
+
 def verify_dispatch_modes(args, output):
     from megamoe_tilexr_modes import MODES
     world = len(args.hosts) * args.num_processes
@@ -197,7 +204,8 @@ def verify_dispatch_modes(args, output):
             use_urma = dispatch_combine_policy(args, ((5120, 2304), 384, 6, tokens, 1, None, 10), world)
             if (record['rank'] != rank or record['world_size'] != world or record['tokens_per_rank'] != tokens or
                     record['op_mode'] != args.op_mode or record['rounds'] != args.tilexr_rounds or not record['cleanup_completed'] or
-                    record.get('combine') != ('tilexr-urma-v0' if use_urma else 'mte')):
+                    record.get('combine') != ('tilexr-urma-v0' if use_urma else 'mte') or
+                    bool(record.get('combine_sentinel', False)) != dispatch_sentinel_policy(args)):
                 raise RuntimeError(f'TileXR裁剪结果来源不一致: {path}')
             if args.op_mode == 'full':
                 valid = all(record[k] == 'PASS' for k in ('finite_output', 'repeated_output', 'expert_counts'))
@@ -240,7 +248,7 @@ def verify_dispatch_modes(args, output):
                     raise RuntimeError(f'TileXR phase trace产物缺失、不完整或来源不一致: {path}')
         records.extend(cases)
     summary = dict(comm_backend='tilexr', control_backend='gloo', dispatch='tilexr-udma-write',
-                   combine_policy=args.combine_policy,
+                   combine_policy=args.combine_policy, combine_sentinel=dispatch_sentinel_policy(args),
                    combine_backends=sorted({r['combine'] for r in records}),
                    op_mode=args.op_mode, executed_stages=list(MODES[args.op_mode]), ranks=world,
                    tokens=args.num_tokens, rounds=args.tilexr_rounds, records=records)
@@ -255,7 +263,8 @@ def verify_dispatch_modes(args, output):
             if any(row.get('timer') != bool(args.timer) or row.get('clock_align') != bool(args.clock_align)
                    for row in measured.values()):
                 raise RuntimeError('TileXR正式计时timer/clock开关来源不一致')
-            stats.update(tokens_per_rank=tokens, op_mode=args.op_mode, timer=bool(args.timer), clock_align=bool(args.clock_align))
+            stats.update(tokens_per_rank=tokens, op_mode=args.op_mode, timer=bool(args.timer), clock_align=bool(args.clock_align),
+                         combine_sentinel=dispatch_sentinel_policy(args))
             if getattr(args, 'measure_combine', False):
                 stats['combine'] = summarize_rank_samples(
                     {rank: row['combine_measurement'] for rank, row in selected.items()}, world,

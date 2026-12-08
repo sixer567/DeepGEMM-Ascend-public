@@ -427,7 +427,7 @@ def main():
     parser.add_argument('--urma-ports', choices=('auto', '6', '6+2'), default='auto',
                         help='auto保持原策略（默认）；6仅用6口；6+2按3:1分配6口和2口，需urma-v0')
     parser.add_argument('--combine-sentinel', choices=('auto', '0', '1'), default='auto',
-                        help='use barrier-free sentinel polling for LL Combine (auto: BS<=128 MTE on, URMA off)')
+                        help='use barrier-free sentinel polling for LL Combine (auto: BS<=128 MTE on, URMA off; TileXR EP16 requires explicit 1)')
     parser.add_argument('--repo', default=str(Path(__file__).resolve().parents[1]), help='same absolute checkout path on every node')
     parser.add_argument('--env-file', help='absolute shell environment file available on every node')
     parser.add_argument('--python', default='python3', help='worker interpreter after environment setup')
@@ -470,6 +470,8 @@ def main():
     if args.dispatch_phase_trace and not (args.comm_backend == 'tilexr' and args.dispatch_urma_write):
         parser.error('--dispatch-phase-trace需要TileXR Dispatch后端')
     if args.comm_backend == 'tilexr':
+        if args.combine_sentinel == '1' and (not args.dispatch_urma_write or args.op_mode != 'full'):
+            parser.error('TileXR sentinel requires full URMA Dispatch')
         modes = ('full', 'dispatch', 'combine', 'no-combine', 'no-dispatch', 'dispatch-combine') if args.dispatch_urma_write else ('full',)
         policies = ('auto', 'mte', 'urma-v0') if args.dispatch_urma_write else ('auto', 'mte')
         if (restricted or args.op_mode not in modes or args.combine_policy not in policies or args.urma_ports != 'auto'):
