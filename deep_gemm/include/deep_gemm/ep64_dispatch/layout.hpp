@@ -133,7 +133,10 @@ struct Config {
     uint32_t num_topk;
     uint32_t hidden;
     uint32_t intermediate_hidden;
+    bool combine_sentinel = false;
 
+    const uint32_t num_combine_banks = combine_sentinel ? 2u : 1u;
+    const uint64_t num_routed_combine_rows = static_cast<uint64_t>(num_max_tokens_per_rank) * num_topk;
     const uint32_t shared_intermediate_hidden = num_shared_experts * intermediate_hidden;
     const uint32_t num_input_sf_pairs = hidden / MX_SF_DIVISOR;
 
@@ -199,7 +202,13 @@ struct Config {
         return static_cast<uint64_t>(src_rank_idx) * (kNumMaxExperts / num_ranks) + local_expert_idx;
     }
 
+    constexpr __aicore__ __attribute__((always_inline)) uint64_t get_combine_bank_row_offset(uint64_t epoch) const {
+        return combine_sentinel ? (epoch & 1u) * num_routed_combine_rows : 0u;
+    }
+
     constexpr __aicore__ __attribute__((always_inline)) uint64_t get_combine_m_idx(uint64_t slot_idx, uint64_t token_idx) const {
+        if (combine_sentinel)
+            return slot_idx < num_topk ? token_idx * num_topk + slot_idx : num_combine_banks * num_routed_combine_rows + token_idx;
         return slot_idx * num_max_tokens_per_rank + token_idx;
     }
 
@@ -419,7 +428,8 @@ public:
 
     // One BF16 slot per route, plus one combined shared slot
     Buffer<bf16_t> combine_input{
-        next_offset, static_cast<uint64_t>(config.num_topk + (config.num_shared_experts > 0)) * config.num_max_tokens_per_rank * config.hidden,
+        next_offset, (config.num_combine_banks * config.num_routed_combine_rows +
+                      (config.num_shared_experts > 0 ? config.num_max_tokens_per_rank : 0u)) * config.hidden,
         kNumBufferAlignmentBytes};
 
     // Shared Linear2 inputs; Linear1 reads original tokens

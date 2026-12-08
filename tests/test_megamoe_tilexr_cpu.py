@@ -11,7 +11,7 @@ import unittest
 from unittest.mock import patch
 from types import SimpleNamespace
 
-from megamoe_tilexr import check_install, verify_dispatch_modes, dispatch_combine_policy
+from megamoe_tilexr import check_install, verify_dispatch_modes, dispatch_combine_policy, dispatch_sentinel_policy
 
 
 class TileXRContract(unittest.TestCase):
@@ -54,6 +54,32 @@ class TileXRContract(unittest.TestCase):
             dispatch_combine_policy(args, ((5120, 2304), 384, 6, 512, 1, None, 10), 64)
         args.combine_policy = 'urma-v0'
         self.assertTrue(dispatch_combine_policy(args, config, 16))
+    def test_sentinel_is_an_independent_ep16_opt_in(self):
+        args = SimpleNamespace(num_processes=8, low_latency=True, combine_policy='mte', combine_sentinel='auto')
+        config = ((5120, 2304), 384, 6, 64, 1, None, 10)
+        self.assertFalse(dispatch_sentinel_policy(args))
+        for policy, expected_urma in (('mte', False), ('urma-v0', True)):
+            args.combine_policy = policy
+            args.combine_sentinel = '1'
+            self.assertTrue(dispatch_sentinel_policy(args))
+            self.assertEqual(dispatch_combine_policy(args, config, 16), expected_urma)
+            args.combine_sentinel = '0'
+            self.assertFalse(dispatch_sentinel_policy(args))
+
+    def test_full_worker_forwards_the_sentinel_mode(self):
+        from megamoe_tilexr_timing import TileXRTiming
+        from unittest.mock import Mock
+        native = SimpleNamespace(fp8_fp4_mega_moe=Mock())
+        domain = SimpleNamespace(handle=SimpleNamespace(buffer_ptrs=[0] * 16), combine_sentinel=True)
+        args = SimpleNamespace(timer_dir=None)
+        timing = TileXRTiming(domain, args, 0, (384, 64, 6, 5120, 2304, 1, 10),
+                              ((), ()), ((), ()), 64)
+        with patch.dict(sys.modules, {'deep_gemm': SimpleNamespace(_C=native)}):
+            for urma in (False, True):
+                timing.raw_full(object(), object(), urma)
+                self.assertEqual(native.fp8_fp4_mega_moe.call_args.args[-2:], ('full', True))
+                self.assertEqual(native.fp8_fp4_mega_moe.call_args.args[-7], urma)
+
     def test_phase_trace_rejects_events_from_an_excluded_stage(self):
         import numpy as np
         from megamoe_tilexr_trace import export_trace
@@ -87,6 +113,10 @@ class TileXRContract(unittest.TestCase):
                                   for _ in range(3)])
                 (folder / f'rank{rank:04d}_tilexr_dispatch.json').write_text(json.dumps([record]))
             verify_dispatch_modes(args, root)
+            args.combine_sentinel = '1'
+            with self.assertRaisesRegex(RuntimeError, '结果来源不一致'):
+                verify_dispatch_modes(args, root)
+            args.combine_sentinel = '0'
             target = root / 'node01/rank0001_tilexr_dispatch.json'
             records = json.loads(target.read_text())
             records[0]['samples'][0]['executed_stages'] = ['dispatch', 'gmm']

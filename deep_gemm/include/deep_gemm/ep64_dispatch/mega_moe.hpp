@@ -4,6 +4,7 @@
 #include <deep_gemm/ep64_dispatch/comm.hpp>
 #include <deep_gemm/ep64_dispatch/token_writer.hpp>
 #include <deep_gemm/ep64_dispatch/layout.hpp>
+#include <deep_gemm/layout/mega_moe.hpp>
 #include <deep_gemm/ep64_dispatch/phase_trace.hpp>
 #include <deep_gemm/ep64_dispatch/scheduler.hpp>
 #if DEEP_GEMM_COMBINE_TILEXR
@@ -126,6 +127,32 @@ constexpr uint32_t kCleanupReadyID = 4;
 // CANN 9.2 forwards mode 12 but does not name write-through-share in its C API enum
 constexpr auto kWriteThroughShare = static_cast<asc_store_l2_cache_mode>(12);
 
+#if DEEP_GEMM_TILEXR_SENTINEL
+using namespace AscendTimer;
+using deep_gemm::mega_moe::vf_check_packed_sentinel_u16;
+using deep_gemm::mega_moe::vf_fill_u16;
+
+template <bool kTrace>
+struct CombineReductionTimer {
+    PhaseTrace<kTrace>& trace;
+    uint64_t begin = 0;
+
+    __aicore__ void start(FixedTiming) { begin = trace.now(); }
+    __aicore__ void end(FixedTiming type) { trace.timer.fixed(type, begin, trace.now()); }
+};
+
+template <bool kTrace>
+struct CombineReductionScope {
+    CombineReductionTimer<kTrace>& timer;
+    uint64_t begin;
+    __aicore__ CombineReductionScope(CombineReductionTimer<kTrace>& timer, DynamicTimingType)
+        : timer(timer), begin(timer.trace.now()) {}
+    __aicore__ ~CombineReductionScope() { timer.trace.end(PhaseEvent::ReduceTail, begin); }
+};
+
+#include <deep_gemm/combine_reduce_impl.hpp>
+
+#else
 template <const auto& kWorkspace>
 struct CombineReduceState {
     static constexpr uint32_t kNumBitsPerWord = sizeof(uint32_t) * 8;
@@ -434,6 +461,8 @@ __aicore__ __forceinline__ void combine_reduce(__gm__ uint8_t* buffer, __gm__ rm
     }
 }
 
+#endif
+
 // AIV0: FP4 weights -> FP8 NZ -> L1B
 template <const auto& kWorkspace, bool kLowLatency, bool kRMSNorm, bool kTrace, typename rmsnorm_type>
 __aicore__ inline void aiv0_weight_pipeline(__gm__ uint8_t* buffer, __gm__ rmsnorm_type* output,
@@ -515,8 +544,10 @@ __aicore__ inline void aiv0_weight_pipeline(__gm__ uint8_t* buffer, __gm__ rmsno
             fp4_stage_idx = (fp4_stage_idx + 1) % kNumFP4Stages;
             nz_stage_idx = (nz_stage_idx + 1) % kNumNZStages;
             l1b_stage_idx = (l1b_stage_idx + 1) % kNumL1BStages;
+#if !DEEP_GEMM_TILEXR_SENTINEL
             if constexpr (not kLowLatency)
                 advance_combine_reduce<kWorkspace, kRMSNorm, kTrace>(buffer, output, num_tokens, reduce, ub_reduce_inputs, rms_eps, trace, rms_weight, 1);
+#endif
         }
         trace.end(PhaseEvent::RoutedWeightIssue, weight_begin, task_idx, pool_block_idx,
                   phase_task_detail(expert_cursors[layer_idx].local_expert_idx, n_block_idx), layer_idx);
@@ -876,8 +907,10 @@ __aicore__ inline void aic_gemm_pipeline(__gm__ uint8_t* buffer, uint32_t num_to
             asc_store_dev(kWorkspace.routed_input_requested.get_ptr(buffer, block), uint32_t{0});
     asc_store_dev(kWorkspace.progress.num_issued_gemms.get_ptr(buffer, core_idx), uint32_t{0});
     asc_store_dev(kWorkspace.progress.metadata_ready.get_ptr(buffer, core_idx), uint8_t{0});
-    for (uint32_t peer_idx = core_idx; peer_idx < kConfig.num_ranks; peer_idx += kNumAICores)
-        asc_store_dev(kWorkspace.combine_ready_prefix.get_ptr(buffer, peer_idx), uint64_t{0});
+    if constexpr (not kConfig.combine_sentinel) {
+        for (uint32_t peer_idx = core_idx; peer_idx < kConfig.num_ranks; peer_idx += kNumAICores)
+            asc_store_dev(kWorkspace.combine_ready_prefix.get_ptr(buffer, peer_idx), uint64_t{0});
+    }
     if (core_idx == 0) {
         asc_store_dev(routed_m_block_count_ptr, uint32_t{0});
         const uint64_t epoch = asc_load_dev(kWorkspace.dispatch_epoch.get_ptr(buffer));
@@ -885,6 +918,7 @@ __aicore__ inline void aic_gemm_pipeline(__gm__ uint8_t* buffer, uint32_t num_to
         // Publish the epoch after recording the preceding metadata extent.
         asc_store_dev(&retired->num_experts, uint64_t{kConfig.num_experts});
         asc_store_dev(&retired->metadata_end, kWorkspace.src_token_metadata.offset + kConfig.num_src_indices * sizeof(uint64_t));
+        asc_store_dev(&retired->reserved, uint64_t{num_tokens});
         asc_store_dev(&retired->epoch, epoch);
     }
     asc_sync_data_barrier(DSB_DDR);
@@ -2582,7 +2616,8 @@ __aicore__ inline void aiv1_epilogue_comm(__gm__ uint8_t* buffer, __gm__ rmsnorm
             if (++ push.stage_idx == num_push_stages)
                 push.stage_idx = 0;
             const uint32_t combine_metadata = asc_load_dev(src_metadata_base + m_idx_in_block);
-            const uint32_t combine_m_idx = combine_metadata & 0x00ffffffu;
+            const uint64_t combine_m_idx = (combine_metadata & 0x00ffffffu) +
+                kConfig.get_combine_bank_row_offset(dispatch_epoch);
             const auto src = src_block + m_idx_in_block * kConfig.hidden;
 
             const uint32_t dst_rank_idx = combine_metadata >> 24;
@@ -2820,8 +2855,10 @@ __aicore__ inline void aiv1_epilogue_comm(__gm__ uint8_t* buffer, __gm__ rmsnorm
         if (metadata_ready)
             advance_combine_push();
         // Return epilogue credits and submit sends before spending the remaining turn on reduction
+#if !DEEP_GEMM_TILEXR_SENTINEL
         if (not kLowLatency and pull_finished and epi.m_idx_in_block == 0)
             advance_combine_reduce<kWorkspace, kRMSNorm, kTrace>(buffer, output, num_tokens, reduce, ub_reduce_inputs, rms_eps, trace, rms_weight, 2);
+#endif
         if constexpr (kLowLatency) {
             const bool progressed = pull_progressed or epilogue_progressed or packing_progressed or
                 (push.pool_block_idx != prev_push_blk) or (push.m_idx_in_block != prev_push_m);
@@ -2861,7 +2898,9 @@ __aicore__ inline void aiv1_epilogue_comm(__gm__ uint8_t* buffer, __gm__ rmsnorm
     }
 #if DEEP_GEMM_COMBINE_TILEXR
     submit_urma();
-    retire_urma();
+    if constexpr (not kConfig.combine_sentinel)
+        retire_urma();
+    const auto pending_completion = jetty.snapshot_completion();
     jetty.close();
     asc_store_dev(sym_buffer.combine_urma_rows + core_idx, jetty_state->committed_head - initial_urma_head);
 #endif
@@ -2876,24 +2915,49 @@ __aicore__ inline void aiv1_epilogue_comm(__gm__ uint8_t* buffer, __gm__ rmsnorm
         const uint64_t publish_begin = trace.now();
         if constexpr (not kRMSNorm)
             notify<PIPE_MTE3, PIPE_MTE2, final_reduce_stages<kWorkspace, rmsnorm_type>()>(kReduceEmpty);
-        asc_sync_inter_arrive(PIPE_MTE3, kCombinePushRetiredID);
-        asc_sync_inter_wait(PIPE_MTE3, kCombinePushRetiredID);
-        for (uint32_t step_idx = core_idx; step_idx < kConfig.num_ranks; step_idx += kNumAICores)
-            copy_ub_to_gm(layout::SymBuffer::map(kWorkspace.combine_ready_prefix.template get_ptr<uint32_t>(buffer, rank_idx),
-                                                 (rank_idx + step_idx) % kConfig.num_ranks, ub_offsets.ptr()),
-                          ub_ready_sentinel.template ptr<uint32_t>(), 1, 8, kDataBlockBytes, asc_store_l2_cache_mode::NOTALLOC_CLEAN);
-        if (core_idx < kConfig.num_ranks)
+        if constexpr (kConfig.combine_sentinel) {
+            notify<PIPE_MTE3, PIPE_S>(kCommDone);
+            wait<PIPE_MTE3, PIPE_S>(kCommDone);
+            asc_store_dev(kWorkspace.combine_ready_prefix.get_ptr(buffer, core_idx),
+                          asc_load_dev(kWorkspace.dispatch_epoch.get_ptr(buffer)));
+        } else {
+            asc_sync_inter_arrive(PIPE_MTE3, kCombinePushRetiredID);
+            asc_sync_inter_wait(PIPE_MTE3, kCombinePushRetiredID);
+            for (uint32_t step_idx = core_idx; step_idx < kConfig.num_ranks; step_idx += kNumAICores)
+                copy_ub_to_gm(layout::SymBuffer::map(kWorkspace.combine_ready_prefix.template get_ptr<uint32_t>(buffer, rank_idx),
+                                                     (rank_idx + step_idx) % kConfig.num_ranks, ub_offsets.ptr()),
+                              ub_ready_sentinel.template ptr<uint32_t>(), 1, 8, kDataBlockBytes, asc_store_l2_cache_mode::NOTALLOC_CLEAN);
+        }
+        if (kConfig.combine_sentinel or core_idx < kConfig.num_ranks)
             trace.end(PhaseEvent::CombineFinalPublish, publish_begin, rank_idx);
         else
             trace.end(PhaseEvent::CommDrain, publish_begin);
     }
     if constexpr (kWorkspace.dispatch_urma_post_only and not kWorkspace.dispatch_urma_first_block_mte)
         drain_deferred_dispatch();
+#if DEEP_GEMM_TILEXR_SENTINEL
+    CombineReductionTimer<kTrace> reduce_timer{trace};
+    combine_reduce<kWorkspace, kLowLatency, kRMSNorm>(buffer, output, num_tokens, rank_idx, 2 * core_idx + 1, reduce, rms_weight, rms_eps, reduce_timer, [&]() __aicore__ {
+        if (epi.phase != sched::BlockPhase::kDone)
+            advance_epilogue(true);
+        return epi.phase == sched::BlockPhase::kDone;
+    });
+#if DEEP_GEMM_COMBINE_TILEXR
+    // The hardware completes the submitted WRs while sentinel reduction runs.
+    // Drain the saved CQ target before AIC can release routed output storage.
+    if constexpr (kConfig.combine_sentinel) {
+        const uint64_t cq_begin = trace.now();
+        pending_completion.drain();
+        trace.end(PhaseEvent::CombineSync, cq_begin);
+    }
+#endif
+#else
     combine_reduce<kWorkspace, kLowLatency, kRMSNorm, kTrace>(buffer, output, num_tokens, rank_idx, 2 * core_idx + 1, reduce, rms_weight, rms_eps, trace, [&]() __aicore__ {
         if (epi.phase != sched::BlockPhase::kDone)
             advance_epilogue(true);
         return epi.phase == sched::BlockPhase::kDone;
     });
+#endif
 }
 
 // kLowLatency trades early combine reduction for faster small-batch dispatch, scheduling, and tail preload
@@ -2927,7 +2991,13 @@ __aicore__ __forceinline__ void mega_moe_body(__gm__ rmsnorm_type* output, __gm_
     static_assert(not kDispatchUrmaPrioritizeEpilogue or kDispatchUrmaInterleavePull);
     static_assert(not kDispatchUrmaPackAfterRecvCounts or kDispatchUrmaPrioritizeEpilogue);
     static constexpr layout::Workspace kWorkspace{
-        {kNumRanks, kNumExperts, kNumSharedExperts, kNumMaxTokensPerRank, kNumTopk, kHidden, kIntermediateHidden},
+        {kNumRanks, kNumExperts, kNumSharedExperts, kNumMaxTokensPerRank, kNumTopk, kHidden, kIntermediateHidden,
+#if DEEP_GEMM_TILEXR_SENTINEL
+         true
+#else
+         false
+#endif
+        },
         kNumMaxProgressBlocks, kDispatchUrmaWriteBatched and kNumRanks > 1,
         kDispatchUrmaWritePeerOwner and kNumRanks > 1,
         kNumRanks > 1 ? kDispatchUrmaWindow : 0, kDispatchUrmaRouteCache and kNumRanks > 1,
@@ -2938,6 +3008,7 @@ __aicore__ __forceinline__ void mega_moe_body(__gm__ rmsnorm_type* output, __gm_
         kDispatchUrmaPrioritizeEpilogue and kNumRanks > 1, kDispatchUrmaPackAfterRecvCounts and kNumRanks > 1};
     constexpr auto& kConfig = kWorkspace.config;
     static_assert(kWorkspace.num_max_progress_blocks >= kConfig.get_num_max_progress_blocks());
+    static_assert(not kConfig.combine_sentinel or (kLowLatency and not kRMSNorm and DEEP_GEMM_TILEXR_OP_MODE == 0));
 
     static_assert(kConfig.get_num_max_m_blocks() < 0x00ffffffu);
     static_assert(kConfig.get_num_ring_blocks() >= kNumCompletionMBlocks or
@@ -3023,11 +3094,18 @@ __aicore__ __forceinline__ void mega_moe_body(__gm__ rmsnorm_type* output, __gm_
         if constexpr (kLowLatency and kRunCombine) {
             if constexpr (not kRMSNorm)
                 notify<PIPE_MTE3, PIPE_MTE2, final_reduce_stages<kWorkspace, rmsnorm_type>()>(kReduceEmpty);
-            asc_sync_inter_arrive(PIPE_MTE3, kCombinePushRetiredID);
+            if constexpr (not kConfig.combine_sentinel)
+                asc_sync_inter_arrive(PIPE_MTE3, kCombinePushRetiredID);
         }
-        if constexpr (kRunCombine)
+        if constexpr (kRunCombine) {
+#if DEEP_GEMM_TILEXR_SENTINEL
+            CombineReductionTimer<kTrace> reduce_timer{trace};
+            combine_reduce<kWorkspace, kLowLatency, kRMSNorm>(buffer, output, num_tokens, rank_idx, aiv_idx, reduce, rms_weight, rms_eps, reduce_timer);
+#else
             combine_reduce<kWorkspace, kLowLatency, kRMSNorm, kTrace>(buffer, output, num_tokens, rank_idx, aiv_idx, reduce, rms_weight, rms_eps, trace);
-        if constexpr (kLowLatency and kRunCombine)
+#endif
+        }
+        if constexpr (kLowLatency and kRunCombine and not kConfig.combine_sentinel)
             asc_sync_inter_wait(PIPE_V, kCombinePushRetiredID);
         // Export the sampled details after the AIV0 pipeline and the AIC
         // metadata notification, keeping trace reads off the ready path.
@@ -3037,7 +3115,13 @@ __aicore__ __forceinline__ void mega_moe_body(__gm__ rmsnorm_type* output, __gm_
         aiv1_epilogue_comm<kWorkspace, kLowLatency, kRMSNorm, kTrace>(
             buffer, output, num_tokens, rank_idx, reduce, activation_clamp, core_idx, sym_buffer, rms_weight, rms_eps, trace);
     }
-    // Handoff read retirement without waiting for the final output stores.
+    // The next rank can reuse the destination once its retirement epoch is published.
+    if constexpr (kConfig.combine_sentinel) {
+        notify<PIPE_MTE3, PIPE_S>(kCommDone);
+        wait<PIPE_MTE3, PIPE_S>(kCommDone);
+        asc_sync_data_barrier(DSB_DDR);
+    }
+    // Handoff read retirement to AIC.
     asc_sync_block_arrive(PIPE_MTE2, kCleanupReadyID);
 
     // Drain this AIV's output stores independently of AIC cleanup.

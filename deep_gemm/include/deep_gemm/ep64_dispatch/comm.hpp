@@ -300,7 +300,7 @@ void build_metadata(__gm__ uint8_t* buffer, uint32_t num_tokens, uint32_t rank_i
             next_epoch = previous.epoch + 1;
             const bool metadata_reusable = previous.num_experts == kConfig.num_experts and
                 kWorkspace.src_token_metadata.offset + kConfig.num_src_indices * sizeof(uint64_t) <= previous.metadata_end;
-            for (uint32_t peer_idx = dst_rank_begin + thread_idx; not metadata_reusable and peer_idx < dst_rank_end; peer_idx += kNumThreadsPerWarp) {
+            for (uint32_t peer_idx = dst_rank_begin + thread_idx; (kConfig.combine_sentinel or not metadata_reusable) and peer_idx < dst_rank_end; peer_idx += kNumThreadsPerWarp) {
                 const auto peer_base = layout::SymBuffer::map(buffer, peer_idx, ub_offsets);
                 const auto peer_epoch_ptr = reinterpret_cast<__gm__ volatile uint64_t*>(&kWorkspace.retired.get_ptr(peer_base)->epoch);
                 DG_SIMT_WAIT_UNTIL(*peer_epoch_ptr >= next_epoch - 1,

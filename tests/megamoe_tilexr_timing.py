@@ -18,7 +18,8 @@ class TileXRTiming:
         e, capacity, k, h, i, shared, clamp = self.config
         deep_gemm._C.fp8_fp4_mega_moe(output, *self.weights, *self.shared_weights, stats, self.domain.handle,
             self.domain.handle.buffer_ptrs, self.rank, capacity, e, k, h, i, shared,
-            (1, 1, 32), 'swiglu', clamp, True, None, None, True, timer, urma, 0, before, False, phase, 'full')
+            (1, 1, 32), 'swiglu', clamp, True, None, None, True, timer, urma, 0, before, False, phase, 'full',
+            self.domain.combine_sentinel)
 
     def clock_context(self):
         clock = self.domain.clock
