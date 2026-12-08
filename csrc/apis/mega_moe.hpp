@@ -67,6 +67,11 @@ struct SymmBuffer {
         DJ_ACL_CHECK(aclrtGetDevice(&device_idx));
         const c10::Device device(c10::DeviceType::PrivateUse1, device_idx);
         buffer_ptrs.assign(allocation->peer_ptrs.begin(), allocation->peer_ptrs.end());
+        for (uint32_t peer_idx = 0; peer_idx < num_ranks; ++ peer_idx) {
+            DJ_HOST_ASSERT(static_cast<uint64_t>(buffer_ptrs[peer_idx]) % layout::kNumBufferAlignmentBytes == 0,
+                           "SymmBuffer peer {} address 0x{:x} is not {}-byte aligned",
+                           peer_idx, static_cast<uint64_t>(buffer_ptrs[peer_idx]), layout::kNumBufferAlignmentBytes);
+        }
         buffer_offsets = torch::tensor(buffer_ptrs, torch::TensorOptions().dtype(torch::kInt64)).sub_(buffer_ptrs[rank_idx]).to(device);
         buffer = torch::from_blob(allocation->buffer, {num_bytes}, [lease = allocation, device, offsets = buffer_offsets](void*) {
             // Wait for device work before the last owner returns the lease to the pool
@@ -154,7 +159,7 @@ static auto get_symm_buffer_size_for_mega_moe(
         if (config.combine_sentinel) {
             const c10::DeviceGuard guard(buffer.device());
             slice_buffer(buffer, workspace.combine_input.offset,
-                         {static_cast<int64_t>(config.num_topk) * num_tokens * hidden}, torch::kInt16)
+                         {static_cast<int64_t>(layout::kNumRecvCountSlots) * config.num_topk * num_tokens * hidden}, torch::kInt16)
                 .fill_(static_cast<int16_t>(layout::kCombineSentinelU16));
         }
         return std::make_tuple(x, x_sf, topk_idx, topk_weights,

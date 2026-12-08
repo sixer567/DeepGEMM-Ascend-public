@@ -162,6 +162,12 @@ struct Config {
         return (src_idx / 8 * (num_experts / num_ranks) + local_expert_idx) * 8 + src_idx % 8;
     }
 
+    constexpr __aicore__ __attribute__((always_inline)) uint64_t get_fast_src_metadata_idx(
+        uint32_t local_expert_idx, uint32_t src_rank_idx, uint32_t src_slot_idx, uint32_t bank_idx = 0) const {
+        return static_cast<uint64_t>(bank_idx) * kNumMaxExperts * kNumFastSrcSlotsPerExpert +
+               get_src_metadata_idx(local_expert_idx, src_rank_idx, src_slot_idx, kNumFastSrcSlotsPerExpert);
+    }
+
     constexpr __aicore__ __attribute__((always_inline)) uint64_t get_expert_recv_idx(
         uint32_t src_rank_idx, uint32_t local_expert_idx, uint32_t slot_idx = 0) const {
         // Use fixed source slices within the existing count allocation.
@@ -169,8 +175,20 @@ struct Config {
                static_cast<uint64_t>(src_rank_idx) * (kNumMaxExperts / num_ranks) + local_expert_idx;
     }
 
-    constexpr __aicore__ __attribute__((always_inline)) uint64_t get_combine_m_idx(uint64_t slot_idx, uint64_t token_idx) const {
-        return slot_idx * num_max_tokens_per_rank + token_idx;
+    constexpr __aicore__ __attribute__((always_inline)) uint64_t get_combine_num_slots() const {
+        return static_cast<uint64_t>(combine_sentinel ? kNumRecvCountSlots : 1u) * num_topk + (num_shared_experts > 0);
+    }
+
+    constexpr __aicore__ __attribute__((always_inline)) uint64_t get_combine_shared_slot() const {
+        return static_cast<uint64_t>(combine_sentinel ? kNumRecvCountSlots : 1u) * num_topk;
+    }
+
+    constexpr __aicore__ __attribute__((always_inline)) uint64_t get_combine_m_idx(
+        uint64_t slot_idx, uint64_t token_idx, uint32_t bank_idx = 0) const {
+        const uint64_t effective_slot = slot_idx < num_topk ?
+            static_cast<uint64_t>(bank_idx) * num_topk + slot_idx :
+            get_combine_shared_slot();
+        return effective_slot * num_max_tokens_per_rank + token_idx;
     }
 
     template <bool kLowLatency>
@@ -266,7 +284,10 @@ public:
     // Sentinel mode double-buffers expert_recv_count by (epoch & 1) to avoid per-step peer retirement checks.
     Buffer<uint32_t> expert_recv_count{next_offset, static_cast<uint64_t>(config.combine_sentinel ? kNumRecvCountSlots : 1u) * kNumMaxExperts};
     Buffer<uint32_t> expert_recv_stats{next_offset, kNumMaxExperts};
-    Buffer<uint64_t> fast_src_metadata{next_offset, static_cast<uint64_t>(kNumMaxExperts) * kNumFastSrcSlotsPerExpert, kNumBufferAlignmentBytes};
+    Buffer<uint64_t> fast_src_metadata{
+        next_offset,
+        static_cast<uint64_t>(config.combine_sentinel ? kNumRecvCountSlots : 1u) * kNumMaxExperts * kNumFastSrcSlotsPerExpert,
+        kNumBufferAlignmentBytes};
     Buffer<uint32_t> routed_m_block_count{next_offset, 1, kL2SectorBytes};
     // v3 的本 rank 到达计数每轮由 AIC 清零，与当前视图的 shape 无关。
     Buffer<uint32_t, kL2SectorBytes> pod_phase0_blocks{next_offset, config.pod_union_phases ? 1u : 0u};
@@ -320,9 +341,9 @@ public:
         .output = {next_offset, config.num_ring_rows * config.hidden, kNumBufferAlignmentBytes},
     };
 
-    // One BF16 slot per route, plus one combined shared slot
+    // One BF16 slot per route (double-buffered by epoch & 1 under combine_sentinel), plus one combined shared slot
     Buffer<bf16_t> combine_input{
-        next_offset, static_cast<uint64_t>(config.num_topk + (config.num_shared_experts > 0)) * config.num_max_tokens_per_rank * config.hidden,
+        next_offset, config.get_combine_num_slots() * config.num_max_tokens_per_rank * config.hidden,
         kNumBufferAlignmentBytes};
 
     // Shared Linear2 inputs; Linear1 reads original tokens

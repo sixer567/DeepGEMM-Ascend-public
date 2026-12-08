@@ -38,9 +38,11 @@ private:
     std::string group_name;
     HcclComm comm = nullptr;
     HcclMemHandle memory_handle = nullptr;
+    void* raw_buffer = nullptr;
     uint32_t rank_idx;
     uint32_t num_ranks;
     uint64_t num_bytes;
+    uint64_t alloc_bytes = 0;
     bool leased = false;
     std::string memory_tag;
 
@@ -111,13 +113,18 @@ private:
         rank_idx(rank_idx),
         num_ranks(num_ranks),
         num_bytes(num_bytes) {
-        DJ_ACL_CHECK(aclrtMalloc(&buffer, num_bytes, ACL_MEM_MALLOC_HUGE_FIRST));
-        DJ_ACL_CHECK(aclrtMemset(buffer, num_bytes, 0, num_bytes));
+        // Reserve 512B alignment headroom so local buffer and every UBMEM peer VA are 512B-aligned
+        constexpr uint64_t kAlignBytes = 512;
+        const auto align_up = [](uint64_t addr) { return (addr + kAlignBytes - 1) & ~(kAlignBytes - 1); };
+        alloc_bytes = num_bytes + kAlignBytes;
+        DJ_ACL_CHECK(aclrtMalloc(&raw_buffer, alloc_bytes, ACL_MEM_MALLOC_HUGE_FIRST));
+        DJ_ACL_CHECK(aclrtMemset(raw_buffer, alloc_bytes, 0, alloc_bytes));
+        buffer = reinterpret_cast<void*>(align_up(reinterpret_cast<uint64_t>(raw_buffer)));
 
         CommMem memory{};
         memory.type = COMM_MEM_TYPE_DEVICE;
-        memory.addr = buffer;
-        memory.size = num_bytes;
+        memory.addr = raw_buffer;
+        memory.size = alloc_bytes;
 
         // NOTES: Ranks must match process-wide registration order, including subgroup allocations
         static std::atomic<uint32_t> next_tag_idx = 0;
@@ -166,9 +173,9 @@ private:
             for (uint32_t memory_idx = 0; memory_idx < num_remote_memories; ++memory_idx) {
                 if (memory_tags[memory_idx] == nullptr or memory_tag != memory_tags[memory_idx])
                     continue;
-                DJ_HOST_ASSERT(remote_memories[memory_idx].size == num_bytes);
+                DJ_HOST_ASSERT(remote_memories[memory_idx].size == alloc_bytes);
                 peer_ptrs[descriptors[idx].remoteRank] =
-                    reinterpret_cast<uint64_t>(remote_memories[memory_idx].addr);
+                    align_up(reinterpret_cast<uint64_t>(remote_memories[memory_idx].addr));
                 found = true;
                 break;
             }

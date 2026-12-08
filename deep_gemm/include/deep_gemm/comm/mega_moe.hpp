@@ -179,14 +179,21 @@ void build_metadata(__gm__ uint8_t* buffer, uint32_t num_tokens, uint32_t rank_i
             next_epoch = previous.epoch + 1;
             if (thread_idx == 0)
                 ub_expert_send_count[kConfig.num_experts] = kConfig.combine_sentinel ? static_cast<uint32_t>(next_epoch & 1u) : 0u;
-            const bool metadata_reusable = not kConfig.combine_sentinel and previous.num_experts == kConfig.num_experts and
+            const bool layout_reusable = previous.num_experts == kConfig.num_experts and
                 kWorkspace.src_token_metadata.offset + kConfig.num_src_indices * sizeof(uint64_t) <= previous.metadata_end;
-            for (uint32_t peer_idx = dst_rank_begin + thread_idx; not metadata_reusable and peer_idx < dst_rank_end; peer_idx += kNumThreadsPerWarp) {
+            // Double-buffered combine_sentinel (expert_recv_count, fast_src_metadata, routed combine_input) isolates
+            // adjacent epochs, so same-shape steps only need peers to have retired (next_epoch - 2).
+            const bool skip_retire_wait = (not kConfig.combine_sentinel and layout_reusable) or
+                (kConfig.combine_sentinel and layout_reusable and next_epoch < layout::kNumRecvCountSlots);
+            const uint64_t required_peer_epoch = (kConfig.combine_sentinel and layout_reusable) ?
+                (next_epoch >= layout::kNumRecvCountSlots ? next_epoch - layout::kNumRecvCountSlots : 0u) :
+                (next_epoch - 1u);
+            for (uint32_t peer_idx = dst_rank_begin + thread_idx; not skip_retire_wait and peer_idx < dst_rank_end; peer_idx += kNumThreadsPerWarp) {
                 const auto peer_base = layout::SymBuffer::map(buffer, peer_idx, ub_offsets);
                 const auto peer_epoch_ptr = reinterpret_cast<__gm__ volatile uint64_t*>(&kWorkspace.retired.get_ptr(peer_base)->epoch);
-                DG_SIMT_WAIT_UNTIL(*peer_epoch_ptr >= next_epoch - 1,
+                DG_SIMT_WAIT_UNTIL(*peer_epoch_ptr >= required_peer_epoch,
                     __asc_simt_vf::printf("MegaMoE prior retirement timeout: rank=%u core=%u peer=%u expected=%llu current=%llu\n",
-                                          rank_idx, core_idx, peer_idx, next_epoch - 1, *peer_epoch_ptr));
+                                          rank_idx, core_idx, peer_idx, required_peer_epoch, *peer_epoch_ptr));
             }
         } else {
             // Count and stage routes within this core's expert range
@@ -238,8 +245,11 @@ void build_metadata(__gm__ uint8_t* buffer, uint32_t num_tokens, uint32_t rank_i
             for (uint32_t slot_idx = lane_idx; slot_idx < num_send_tokens; slot_idx += kNumThreadsPerWarp) {
                 const uint32_t token_topk_idx = token_topk_idx_ptr[slot_idx];
                 const uint32_t weight_bits = *kWorkspace.input.topk_weights.template get_ptr<uint32_t>(buffer, token_topk_idx);
+                const uint64_t src_meta_idx = kLowLatency ?
+                    kConfig.get_fast_src_metadata_idx(local_expert_idx, rank_idx, slot_idx, send_recv_slot) :
+                    kConfig.get_src_metadata_idx(local_expert_idx, rank_idx, slot_idx);
                 asc_stcg((kLowLatency ? kWorkspace.fast_src_metadata : kWorkspace.src_token_metadata).get_ptr(
-                    remote_base, kConfig.get_src_metadata_idx(local_expert_idx, rank_idx, slot_idx, kLowLatency ? layout::kNumFastSrcSlotsPerExpert : 0)),
+                    remote_base, src_meta_idx),
                     (static_cast<uint64_t>(weight_bits) << 32) | (kLowLatency ? layout::kRecordArrivalBit : 0) | token_topk_idx);
             }
         }
