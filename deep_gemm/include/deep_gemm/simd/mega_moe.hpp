@@ -265,50 +265,107 @@ __simd_vf__ inline void vf_fill_u16(__ubuf__ uint16_t* dst, uint16_t value) {
         asc_storealign(dst + i, v, mask_b16);
 }
 
-// Check kNumMarksU16 contiguous 16-bit sentinel marks gathered via 1D strided MTE2 (dst_stride = sizeof(uint16_t)).
-// Stores the matched sentinel count into *out_sentinel_count.
-template <uint32_t kNumMarksU16>
-__simd_vf__ inline void vf_check_packed_sentinel_u16(__ubuf__ uint16_t* marks,
-                                                     __ubuf__ uint32_t* out_sentinel_count,
-                                                     uint16_t sentinel_u16) {
-    constexpr uint32_t kElemsPerVec = sizeof(vector_uint16_t) / sizeof(uint16_t);
-    constexpr uint32_t kFullVecs = kNumMarksU16 / kElemsPerVec;
-    constexpr uint32_t kTailU16s = kNumMarksU16 % kElemsPerVec;
-    static_assert(kNumMarksU16 > 0);
-    const auto mask_b16 = asc_create_mask_b16(PAT_ALL);
-    vector_uint16_t ones;
+template <uint32_t kTopk>
+inline constexpr uint32_t kCoarseSlotBytes = aligned(kTopk * uint32_t{sizeof(uint16_t)}, kDataBlockBytes);
+
+// One unsigned maximum per 32B block detects 0xffff across all participating routes.
+template <uint32_t kTopk>
+__simd_vf__ inline void vf_check_coarse_sentinel_u16(__ubuf__ uint16_t* marks, uint32_t pending_count,
+                                                     __ubuf__ uint32_t* results, bool has_masked_pending) {
+    constexpr uint32_t kSlotLanes = kCoarseSlotBytes<kTopk> / sizeof(uint16_t);
+    constexpr uint32_t kVectorLanes = sizeof(vector_uint16_t) / sizeof(uint16_t);
+    constexpr uint32_t kTokensPerVec = kVectorLanes / kSlotLanes;
+    constexpr uint32_t kWordBits = sizeof(uint32_t) * 8;
+    static_assert(layout::kCombineSentinelU16 == UINT16_MAX);
+    const auto all = asc_create_mask_b16(PAT_ALL);
+    uint32_t heads = kTokensPerVec;
+    const auto tokens = asc_update_mask_b16(heads);
+    vector_int16_t lanes;
+    vector_uint16_t routes, low_bits, ones, weights;
+    asc_arange(lanes, 0);
+    asc_duplicate_scalar(low_bits, uint16_t(kSlotLanes - 1));
+    asc_and(routes, reinterpret_cast<vector_uint16_t&>(lanes), low_bits, all);
+    vector_bool route_mask;
+    asc_lt_scalar(route_mask, routes, uint16_t(kTopk), all);
     asc_duplicate_scalar(ones, uint16_t{1});
-    vector_bool any_eq;
-    if constexpr (kFullVecs > 0) {
-        vector_uint16_t val0;
-        asc_loadalign(val0, marks);
-        asc_eq_scalar(any_eq, val0, sentinel_u16, mask_b16);
+    asc_shiftleft(weights, ones, lanes, tokens);
+
+    const auto all_b32 = asc_create_mask_b32(PAT_ALL);
+    vector_uint32_t lo, hi;
+    asc_duplicate_scalar(lo, 0u);
+    asc_duplicate_scalar(hi, 0u);
+    for (uint32_t base = 0; base < pending_count; base += kTokensPerVec) {
+        vector_uint16_t values, maxima;
+        asc_loadalign_postupdate(values, marks, kVectorLanes);
+        auto valid = route_mask;
+        if (has_masked_pending) {
+            // One packed route bit per u16 lane, widened by the predicate load.
+            valid = asc_loadalign_mask_upsample(results + base * kSlotLanes / kWordBits);
+        }
+        asc_reduce_max_datablock(maxima, values, valid);
+        if constexpr (kCoarseSlotBytes<kTopk> > kDataBlockBytes) {
+            vector_uint16_t even, odd;
+            asc_deintlv(even, odd, maxima, maxima);
+            asc_max(maxima, even, odd, tokens);
+        }
+        vector_bool ready;
+        vector_uint32_t bits;
+        asc_ne_scalar(ready, maxima, layout::kCombineSentinelU16, tokens);
+        asc_and(ready, ready, tokens, all);
+        asc_reduce_sum(bits, weights, ready);
+        asc_shiftleft_scalar(bits, bits, base % kWordBits, all_b32);
+        if (base < kWordBits)
+            asc_or(lo, lo, bits, all_b32);
+        else
+            asc_or(hi, hi, bits, all_b32);
+    }
+    asc_storealign_1st(results, lo);
+    asc_storealign_1st(results + 1, hi);
+}
+
+// Test the mark in the last vector of each routed block of the actual reduce input.
+template <uint32_t kNumSentinelBlocks>
+__simd_vf__ inline void vf_check_ub_rows_sentinel_u16(__ubuf__ uint16_t* rows, uint32_t num_routed,
+                                                      __ubuf__ uint32_t* results) {
+    constexpr uint32_t kVectorLanes = sizeof(vector_uint16_t) / sizeof(uint16_t);
+    constexpr uint32_t kBlockLanes = layout::kNumBufferAlignmentBytes / sizeof(uint16_t);
+    constexpr uint32_t kMarkLane = kVectorLanes - kDataBlockBytes / sizeof(uint16_t);
+    constexpr uint32_t kUnroll = 4;
+    const auto all = asc_create_mask_b16(PAT_ALL);
+    vector_int16_t lanes;
+    vector_bool mark;
+    asc_arange(lanes, 0);
+    asc_eq_scalar(mark, lanes, int16_t(kMarkLane), all);
+    const auto empty = asc_not(all, all);
+    vector_bool hits[kUnroll] = {empty, empty, empty, empty};
+    auto ptr = rows + kBlockLanes - kVectorLanes;
+    const uint32_t blocks = num_routed * kNumSentinelBlocks;
+    for (uint32_t group = 0; group < blocks / kUnroll; ++ group) {
         #pragma unroll
-        for (uint32_t v = 1; v < kFullVecs; ++ v) {
-            vector_uint16_t val;
+        for (uint32_t i = 0; i < kUnroll; ++ i) {
+            vector_uint16_t values;
             vector_bool eq;
-            asc_loadalign(val, marks + v * kElemsPerVec);
-            asc_eq_scalar(eq, val, sentinel_u16, mask_b16);
-            asc_or(any_eq, any_eq, eq, mask_b16);
+            asc_loadalign_postupdate(values, ptr, kBlockLanes);
+            asc_eq_scalar(eq, values, layout::kCombineSentinelU16, mark);
+            asc_or(hits[i], hits[i], eq, all);
         }
     }
-    if constexpr (kTailU16s > 0) {
-        uint32_t tail_count = kTailU16s;
-        const auto tail_mask = asc_update_mask_b16(tail_count);
-        vector_uint16_t val;
+    for (uint32_t i = 0; i < blocks % kUnroll; ++ i) {
+        vector_uint16_t values;
         vector_bool eq;
-        asc_loadalign(val, marks + kFullVecs * kElemsPerVec);
-        asc_eq_scalar(eq, val, sentinel_u16, tail_mask);
-        if constexpr (kFullVecs > 0) {
-            asc_and(eq, eq, tail_mask, mask_b16);
-            asc_or(any_eq, any_eq, eq, mask_b16);
-        } else {
-            asc_and(any_eq, eq, tail_mask, mask_b16);
-        }
+        asc_loadalign_postupdate(values, ptr, kBlockLanes);
+        asc_eq_scalar(eq, values, layout::kCombineSentinelU16, mark);
+        asc_or(hits[0], hits[0], eq, all);
     }
-    vector_uint32_t hits;
-    asc_reduce_sum(hits, ones, any_eq);
-    asc_storealign_1st(out_sentinel_count, hits);
+    asc_or(hits[0], hits[0], hits[1], all);
+    asc_or(hits[2], hits[2], hits[3], all);
+    asc_or(hits[0], hits[0], hits[2], all);
+    asc_and(hits[0], hits[0], mark, all);
+    vector_uint16_t ones;
+    vector_uint32_t count;
+    asc_duplicate_scalar(ones, uint16_t{1});
+    asc_reduce_sum(count, ones, hits[0]);
+    asc_storealign_1st(results, count);
 }
 
 } // namespace deep_gemm::mega_moe
