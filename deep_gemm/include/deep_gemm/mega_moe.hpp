@@ -110,9 +110,8 @@ constexpr PipeEvent<PIPE_V, PIPE_MTE3> kSentinelTileReady{4};
 // Both AIVs notify AIC when their local workspace reads have retired
 constexpr uint32_t kCleanupReadyID = 4;
 
-// Sentinel polling constants (2B BF16 qNaN at +480 of every 512B block, packed tightly into UB)
-constexpr bool kCheck512BOnly = true;
-constexpr uint32_t kSentinelStrideBytes = kCheck512BOnly ? layout::kNumBufferAlignmentBytes : kL2SectorBytes;
+// URMA kernels can also receive MTE rows. Both paths mark the final data block of each sector.
+constexpr uint32_t kSentinelStrideBytes = kL2SectorBytes;
 constexpr uint32_t kSentinelMarkBytes = static_cast<uint32_t>(sizeof(uint16_t));
 constexpr uint32_t kSentinelMarkOffsetBytes = kSentinelStrideBytes - kDataBlockBytes;
 constexpr uint32_t kSentinelTileBytes = static_cast<uint32_t>(sizeof(vector_uint16_t));
@@ -327,7 +326,7 @@ __aicore__ inline bool advance_combine_reduce(__gm__ uint8_t* buffer, __gm__ rms
                 TimerScope<kTimer> trace(timer, AIV_REDUCE_ISSUE);
                 notify<PIPE_MTE2, PIPE_V>(kReduceFull, stage);
                 wait<PIPE_MTE2, PIPE_V>(kReduceFull, stage);
-                vf_combine_reduce_sentinel_u16<kHasSharedExperts, kCheck512BOnly>(
+                vf_combine_reduce_sentinel_u16<kHasSharedExperts, kSentinelStrideBytes == layout::kNumBufferAlignmentBytes>(
                     inputs, ub_output(stage), item.num_routed, kConfig.hidden, status, stage);
                 notify<PIPE_V, PIPE_MTE3>(kReduceOutputFull, stage);
                 notify<PIPE_V, PIPE_S>(kSentinelChecked, stage);
@@ -359,18 +358,17 @@ __aicore__ inline bool advance_combine_reduce(__gm__ uint8_t* buffer, __gm__ rms
                 if (retire(0, item.tok, true))
                     return true;
                 defer(item);
-                poll.streak = 0;
             }
 
-            // Each ready bit is consumed exactly once. Pending indices remain stable until
-            // the FIFO drains. A direct hit never enters the pending window.
-            const bool direct = state.token_idx < num_tokens and
-                (poll.pending_mask == 0 or (poll.streak >= kPreloadStages and
-                 asc_popc(poll.pending_mask) <= kSentinelPendingWindow - kPreloadStages));
+            // Reserve a retry slot for each new token only when an AIV can own more than a window.
+            uint32_t direct_end = num_tokens;
+            if constexpr (ceil_div(kConfig.num_max_tokens_per_rank, kNumAIVs) > kSentinelPendingWindow) {
+                const uint32_t free_slots = kSentinelPendingWindow - asc_popc(poll.pending_mask);
+                direct_end = min(static_cast<uint64_t>(num_tokens), static_cast<uint64_t>(state.token_idx) + free_slots * kNumAIVs);
+            }
+            const bool direct = state.token_idx < direct_end;
             uint64_t ready = 0;
             if (not direct) {
-                while (state.token_idx < num_tokens and poll.pending_mask != UINT64_MAX)
-                    defer(next_token());
                 const bool has_masked = poll.num_masked_pending != 0;
                 for (uint64_t bits = poll.pending_mask; bits; bits &= bits - 1) {
                     const uint32_t idx = asc_ffz(~bits);
@@ -395,10 +393,9 @@ __aicore__ inline bool advance_combine_reduce(__gm__ uint8_t* buffer, __gm__ rms
             SentinelPendingEntry ring[kPreloadStages];
             uint32_t pending_idx[kPreloadStages];
             uint32_t head = 0, tail = 0, count = 0;
-            bool issue_new = direct;
             const auto next_stage = [](uint32_t s) __aicore__ { return s + 1 == kPreloadStages ? 0u : s + 1; };
             while (true) {
-                while (count < kPreloadStages and (ready or (issue_new and state.token_idx < num_tokens))) {
+                while (count < kPreloadStages and (ready or state.token_idx < direct_end)) {
                     if (direct) {
                         ring[tail] = next_token();
                     } else {
@@ -415,18 +412,12 @@ __aicore__ inline bool advance_combine_reduce(__gm__ uint8_t* buffer, __gm__ rms
                     break;
                 const auto& item = ring[head];
                 if (retire(head, item.tok, direct)) {
-                    ++ poll.streak;
                     if (not direct) {
                         poll.pending_mask = asc_clear_nthbit(poll.pending_mask, pending_idx[head]);
                         poll.num_masked_pending -= item.valid != kRoutedMask;
                     }
-                } else {
-                    poll.streak = 0;
-                    if (direct) {
-                        defer(item);
-                        issue_new = false;
-                    }
-                }
+                } else if (direct)
+                    defer(item);
                 head = next_stage(head);
                 -- count;
             }
@@ -605,7 +596,7 @@ __aicore__ __forceinline__ void combine_reduce(__gm__ uint8_t* buffer, __gm__ rm
     struct SentinelPollState {
         SentinelPendingEntry pending[kMaxOwnedTokens < kSentinelPendingWindow ? kMaxOwnedTokens : kSentinelPendingWindow];
         uint64_t pending_mask = 0;
-        uint32_t num_masked_pending = 0, streak = 0;
+        uint32_t num_masked_pending = 0;
     };
     PreloadSlot slots[kConfig.combine_sentinel ? 1 : (kPreloadStages ? kPreloadStages : 1)]{};
     SentinelPollState sentinel_poll;
@@ -1123,7 +1114,7 @@ __aicore__ inline void aiv1_epilogue_comm(__gm__ uint8_t* buffer, __gm__ rmsnorm
     // Push tokens         3  H * 2
     // Early reduce        2  Remaining UB, rounded down to whole vectors
     // Without early reduction, push expands into available UB up to kNumPushStages
-    // Peer offsets and push tokens start at 32-byte boundaries
+    // Push slots use the same row alignment as the routed and combine GM buffers.
     // Final reduce reuses UB from offset 0 after MTE3 stores complete
     constexpr ub_ptr<bfloat16_t> ub_accum(STORE_BLOCK_M, BLOCK_N);
     constexpr ub_ptr<float> ub_route_weights(1, STORE_BLOCK_M, ub_accum.offset(kNumEpilogueStages));
@@ -1137,7 +1128,7 @@ __aicore__ inline void aiv1_epilogue_comm(__gm__ uint8_t* buffer, __gm__ rmsnorm
 
     // Progress stays separate; push and early reduction share only the optional stages
     constexpr ub_ptr<uint32_t> ub_progress_delta(1, kNumUBAlignmentBytes / sizeof(uint32_t), aligned(ub_offsets.offset(1), kNumUBAlignmentBytes));
-    constexpr ub_ptr<bfloat16_t> ub_push_token(1, kConfig.hidden, ub_progress_delta.offset(1));
+    constexpr ub_ptr<bfloat16_t> ub_push_token(1, kConfig.hidden, aligned(ub_progress_delta.offset(1), layout::kNumBufferAlignmentBytes));
     constexpr ub_ptr<uint64_t> ub_ready_sentinel(1, kDataBlockBytes / sizeof(uint64_t), UBSizeBytes - (kLowLatency ? kDataBlockBytes : 0));
     static_assert(ub_push_token.offset(kNumPushStagesWithEarlyReduce) <= ub_ready_sentinel.addr, "AIV1 push UB overflow");
     constexpr auto ub_reduce_inputs = make_reduce_buffer<kWorkspace, kRMSNorm, rmsnorm_type>(ub_push_token.offset(kNumPushStagesWithEarlyReduce));
