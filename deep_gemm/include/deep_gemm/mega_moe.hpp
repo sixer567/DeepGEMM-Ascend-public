@@ -17,6 +17,13 @@
 #include <deep_gemm/comm/urma.hpp>
 #endif
 
+#ifndef DEEP_GEMM_DISPATCH_READ_START_PROBE
+#define DEEP_GEMM_DISPATCH_READ_START_PROBE 1
+#endif
+#ifndef DEEP_GEMM_DISPATCH_ONLY_FIRST_BLOCK
+#define DEEP_GEMM_DISPATCH_ONLY_FIRST_BLOCK 0
+#endif
+
 namespace deep_gemm::mega_moe {
 
 constexpr bool kUseSentinelCombine = true;
@@ -1552,9 +1559,11 @@ __aicore__ inline void aiv1_epilogue_comm(__gm__ uint8_t* buffer, __gm__ rmsnorm
         }
 
         for (uint32_t step_idx = 0; step_idx < (kLowLatency ? ceil_div(BLOCK_M, kNumAICores) : kNumCommRowsPerStep) and pull.m_idx_in_block < pull.valid_m; ++ step_idx) {
+#if !DEEP_GEMM_DISPATCH_READ_START_PROBE
             if constexpr (kTimer)
                 if (dispatch_rows == 0)
                     dispatch_start = asc_get_system_cycle();
+#endif
             const uint32_t m_idx_in_block = pull.m_idx_in_block;
             pull.m_idx_in_block += kNumAICores;
             const uint32_t stage_idx = pull.stage_idx;
@@ -1629,28 +1638,35 @@ __aicore__ inline void aiv1_epilogue_comm(__gm__ uint8_t* buffer, __gm__ rmsnorm
             pull.stage_idx = (stage_idx + rows) % kNumPullStages;
             constexpr uint32_t sf_bytes = kConfig.num_input_sf_pairs * sizeof(int16_t);
             if constexpr (kTimer) {
+#if DEEP_GEMM_DISPATCH_READ_START_PROBE
+                if (dispatch_rows == 0)
+                    dispatch_start = asc_get_system_cycle();
+#endif
                 dispatch_rows += rows;
                 dispatch_pairs += rows == 2;
             }
-            copy_gm_to_ub(ub_pull_token[stage_idx],
-                          kWorkspace.input.acts.data.get_ptr(remote_base, static_cast<uint64_t>(src_token_idx) * kConfig.hidden),
-                          rows, kConfig.hidden, src_stride * kConfig.hidden, kConfig.hidden,
-                          kLowLatency ? asc_load_l2_cache_mode::NOTALLOC_KEEP : asc_load_l2_cache_mode::NORMAL_LAST_VICTIM);
-            copy_gm_to_ub(ub_pull_sf[stage_idx].ptr(),
-                          kWorkspace.input.acts.sf.get_ptr(remote_base, static_cast<uint64_t>(src_token_idx) * kConfig.num_input_sf_pairs),
-                          rows, kConfig.num_input_sf_pairs, src_stride * sf_bytes,
-                          kLowLatency ? asc_load_l2_cache_mode::NOTALLOC_KEEP : asc_load_l2_cache_mode::NORMAL_FIRST_VICTIM);
-            // 一个 Full 覆盖整个 MTE2 批次，MTE3 最后归还两份 Empty。
-            notify<PIPE_MTE2, PIPE_MTE3>(kPullFull, stage_idx);
+            const bool skip_pull_dma = DEEP_GEMM_DISPATCH_ONLY_FIRST_BLOCK and pull.pool_block_idx >= 1;
+            if (not skip_pull_dma) {
+                copy_gm_to_ub(ub_pull_token[stage_idx],
+                              kWorkspace.input.acts.data.get_ptr(remote_base, static_cast<uint64_t>(src_token_idx) * kConfig.hidden),
+                              rows, kConfig.hidden, src_stride * kConfig.hidden, kConfig.hidden,
+                              kLowLatency ? asc_load_l2_cache_mode::NOTALLOC_KEEP : asc_load_l2_cache_mode::NORMAL_LAST_VICTIM);
+                copy_gm_to_ub(ub_pull_sf[stage_idx].ptr(),
+                              kWorkspace.input.acts.sf.get_ptr(remote_base, static_cast<uint64_t>(src_token_idx) * kConfig.num_input_sf_pairs),
+                              rows, kConfig.num_input_sf_pairs, src_stride * sf_bytes,
+                              kLowLatency ? asc_load_l2_cache_mode::NOTALLOC_KEEP : asc_load_l2_cache_mode::NORMAL_FIRST_VICTIM);
+                // 一个 Full 覆盖整个 MTE2 批次，MTE3 最后归还两份 Empty。
+                notify<PIPE_MTE2, PIPE_MTE3>(kPullFull, stage_idx);
 
-            // Stage routed inputs
-            wait<PIPE_MTE2, PIPE_MTE3>(kPullFull, stage_idx);
-            copy_ub_to_gm(kWorkspace.routed.l1_acts.data.get_ptr(buffer, ring_m_idx * kConfig.hidden),
-                          ub_pull_token[stage_idx].ptr(), rows, kConfig.hidden,
-                          dst_stride * kConfig.hidden, kWriteThroughShare);
-            copy_ub_to_gm(kWorkspace.routed.l1_acts.sf.get_ptr(buffer, ring_m_idx * kConfig.num_input_sf_pairs),
-                          ub_pull_sf[stage_idx].ptr(), rows, kConfig.num_input_sf_pairs,
-                          dst_stride * sf_bytes, kWriteThroughShare);
+                // Stage routed inputs
+                wait<PIPE_MTE2, PIPE_MTE3>(kPullFull, stage_idx);
+                copy_ub_to_gm(kWorkspace.routed.l1_acts.data.get_ptr(buffer, ring_m_idx * kConfig.hidden),
+                              ub_pull_token[stage_idx].ptr(), rows, kConfig.hidden,
+                              dst_stride * kConfig.hidden, kWriteThroughShare);
+                copy_ub_to_gm(kWorkspace.routed.l1_acts.sf.get_ptr(buffer, ring_m_idx * kConfig.num_input_sf_pairs),
+                              ub_pull_sf[stage_idx].ptr(), rows, kConfig.num_input_sf_pairs,
+                              dst_stride * sf_bytes, kWriteThroughShare);
+            }
             notify<PIPE_MTE3, PIPE_MTE2>(kPullEmpty, stage_idx);
             if (rows == 2)
                 notify<PIPE_MTE3, PIPE_MTE2>(kPullEmpty, stage_idx + 1);
@@ -1680,6 +1696,12 @@ __aicore__ inline void aiv1_epilogue_comm(__gm__ uint8_t* buffer, __gm__ rmsnorm
                     dispatch_rows = dispatch_pairs = 0;
                 }
             }
+#if DEEP_GEMM_DISPATCH_ONLY_FIRST_BLOCK
+            if (pull.pool_block_idx == 0 and (not kConfig.pod_union_fixed_m or not v4_mixed or v4_pass == 1)) {
+                comm::wait_for_block<kWorkspace>(buffer, rank_idx, layout::kDispatched,
+                                                 num_shared_m_blocks + pull.pool_block_idx, kNumAICores);
+            }
+#endif
             ++ pull.pool_block_idx;
             pull.m_idx_in_block = core_idx;
         }
