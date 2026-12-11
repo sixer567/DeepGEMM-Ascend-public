@@ -194,6 +194,41 @@ __aicore__ constexpr uint32_t final_reduce_stages() {
     }
 }
 
+template <const auto& kWorkspace>
+__aicore__ __forceinline__ void reset_combine_token(__gm__ bfloat16_t* combine_input, uint32_t token_idx,
+                                                    uint64_t routed_mask, __ubuf__ uint8_t* sentinel) {
+    constexpr auto& kConfig = kWorkspace.config;
+    constexpr uint32_t kRowBytes = kConfig.hidden * sizeof(bfloat16_t);
+    constexpr uint32_t kFlagsPerRow = kRowBytes / kCombineSentinelStrideBytes;
+    constexpr uint64_t kRouteStrideBytes = static_cast<uint64_t>(kConfig.num_max_tokens_per_rank) * kRowBytes;
+    constexpr uint64_t kAllRoutedMask =
+        kConfig.num_topk >= 64 ? ~uint64_t{0} : ((uint64_t{1} << kConfig.num_topk) - 1ull);
+    if (routed_mask == 0)
+        return;
+    if (routed_mask == kAllRoutedMask) {
+        const auto dst = reinterpret_cast<__gm__ uint8_t*>(
+            combine_input + kConfig.get_combine_m_idx(0, token_idx) * kConfig.hidden) +
+            kCombineSentinelStrideBytes - kDataBlockBytes;
+        if constexpr (kConfig.num_topk > 1) {
+            asc_set_ub2gm_loop_size(kConfig.num_topk, 1);
+            asc_set_ub2gm_loop1_stride(0, kRouteStrideBytes);
+        }
+        asc_copy_ub2gm_align(dst, sentinel, kFlagsPerRow, kDataBlockBytes,
+                             asc_store_l2_cache_mode::NOTALLOC_CLEAN, kCombineSentinelStrideBytes, 0);
+        if constexpr (kConfig.num_topk > 1)
+            asc_set_ub2gm_loop_size(1, 1);
+        return;
+    }
+    for (uint64_t m = routed_mask; m != 0; m &= m - 1ull) {
+        const uint32_t topk_slot_idx = static_cast<uint32_t>(asc_ffz(~m));
+        const auto dst = reinterpret_cast<__gm__ uint8_t*>(
+            combine_input + kConfig.get_combine_m_idx(topk_slot_idx, token_idx) * kConfig.hidden) +
+            kCombineSentinelStrideBytes - kDataBlockBytes;
+        asc_copy_ub2gm_align(dst, sentinel, kFlagsPerRow, kDataBlockBytes,
+                             asc_store_l2_cache_mode::NOTALLOC_CLEAN, kCombineSentinelStrideBytes, 0);
+    }
+}
+
 // True once all output chunks are issued; in kSentinel mode polls 0xFFFF sentinels in the active bank
 template <const auto& kWorkspace, bool kLowLatency, bool kRMSNorm, bool kFinalCombine = false, uint32_t kPreloadStages = 0,
           typename rmsnorm_type = bfloat16_t, typename slot_t = void, bool kTimer = false>
@@ -202,7 +237,8 @@ __aicore__ inline bool advance_combine_reduce(__gm__ uint8_t* buffer, __gm__ rms
                                               const ub_ptr<bfloat16_t>& ub_reduce_inputs, float rms_eps, PipelineTimer<kTimer>& timer,
                                               __gm__ rmsnorm_type* rms_weight = nullptr, uint32_t num_steps = ~0u,
                                               slot_t* slots = nullptr, __ubuf__ uint16_t* ub_sentinel_status = nullptr,
-                                              __ubuf__ uint32_t* ub_token_meta = nullptr, __ubuf__ uint8_t* ub_tail_probe = nullptr) {
+                                              __ubuf__ uint32_t* ub_token_meta = nullptr, __ubuf__ uint8_t* ub_tail_probe = nullptr,
+                                              __ubuf__ uint8_t* current_sentinel = nullptr) {
     constexpr auto& kConfig = kWorkspace.config;
     constexpr bool kSentinel = kLowLatency and kUseSentinelCombine;
     constexpr bool kHasSharedExperts = kConfig.num_shared_experts > 0;
@@ -487,6 +523,8 @@ __aicore__ inline bool advance_combine_reduce(__gm__ uint8_t* buffer, __gm__ rms
                                   ub_output, 1, kConfig.hidden, kConfig.hidden * sizeof(rmsnorm_type),
                                   asc_store_l2_cache_mode::NORMAL_FIRST_VICTIM);
                     notify<PIPE_MTE3, PIPE_MTE2>(kReduceEmpty, s);
+                    if constexpr (kResetCurrentCombineBank<kWorkspace, kRMSNorm>)
+                        reset_combine_token<kWorkspace>(combine_input, item.tok, item.valid & kRoutedMask, current_sentinel);
                     item.tok = ~0u;
                     -- state.num_remaining_tokens;
                     if (++ pending.streak >= kPreloadStages)
@@ -657,6 +695,8 @@ __aicore__ inline bool advance_combine_reduce(__gm__ uint8_t* buffer, __gm__ rms
             // Save the resume position
             state.channel_idx = channel_base + num_channels;
             if (state.channel_idx == kConfig.hidden) {
+                if constexpr (kSentinel and kResetCurrentCombineBank<kWorkspace, kRMSNorm>)
+                    reset_combine_token<kWorkspace>(combine_input, token_idx, state.active_routed_mask, current_sentinel);
                 state.channel_idx = 0;
                 state.token_idx = next_token_idx;
                 state.reduced_token_mask[word_idx] |= token_bit;
@@ -829,7 +869,7 @@ __aicore__ __forceinline__ void combine_reduce(__gm__ uint8_t* buffer, __gm__ rm
             const uint32_t prev_rem = reduce.num_remaining_tokens;
             const bool reduce_done = advance_combine_reduce<kWorkspace, kLowLatency, kRMSNorm, true, kPreloadStages>(
                 buffer, output, num_tokens, active_bank, reduce, ub_reduce_inputs, rms_eps, timer, rms_weight, ~0u, &pending,
-                ub_sentinel_status.ptr(), ub_token_meta.ptr(), ub_tail_probe.ptr());
+                ub_sentinel_status.ptr(), ub_token_meta.ptr(), ub_tail_probe.ptr(), current_sentinel);
             if (epilogue_done and reduce_done)
                 return true;
             if (reduce.num_remaining_tokens == prev_rem) {
@@ -860,23 +900,6 @@ __aicore__ __forceinline__ void combine_reduce(__gm__ uint8_t* buffer, __gm__ rm
                 asc_load_dev(kWorkspace.combine_ready_prefix.get_ptr(buffer, peer_idx)), false);
         });
         timer.end(AIV_FINAL_REDUCE_POLL);
-        if constexpr (kResetCurrentCombineBank<kWorkspace, kRMSNorm>) {
-            // Reduction has finished all reads of this AIV's round-robin tokens.
-            if (aiv_idx < num_tokens) {
-                const uint32_t owned_tokens = ceil_div(num_tokens - aiv_idx, kNumAIVs);
-                constexpr uint32_t kFlagsPerRow = kRowBytes / kCombineSentinelStrideBytes;
-
-                const auto bank = kWorkspace.combine_input.get_ptr(buffer, active_bank * kWorkspace.combine_bank_elems);
-                const auto dst = reinterpret_cast<__gm__ uint8_t*>(bank) +
-                                 static_cast<uint64_t>(aiv_idx) * kRowBytes + kCombineSentinelStrideBytes - kDataBlockBytes;
-                asc_set_ub2gm_loop_size(owned_tokens, kConfig.num_topk);
-                asc_set_ub2gm_loop1_stride(0, static_cast<uint64_t>(kNumAIVs) * kRowBytes);
-                asc_set_ub2gm_loop2_stride(0, static_cast<uint64_t>(kConfig.num_max_tokens_per_rank) * kRowBytes);
-                asc_copy_ub2gm_align(dst, current_sentinel, kFlagsPerRow, kDataBlockBytes,
-                                     asc_store_l2_cache_mode::NOTALLOC_CLEAN, kCombineSentinelStrideBytes, 0);
-                asc_set_ub2gm_loop_size(1, 1);
-            }
-        }
     } else {
         struct { uint32_t tok = ~0u, valid = 0, pending = 0, meta[kConfig.num_topk]{}; } slots[kPreloadStages ? kPreloadStages : 1]{};
         // 这段包含轮询、预取和归约发射，不是纯等待。
@@ -2203,7 +2226,6 @@ __aicore__ inline void aiv1_epilogue_comm(__gm__ uint8_t* buffer, __gm__ rmsnorm
             advance_epilogue(true);
         return epi.phase == sched::BlockPhase::kDone and urma_drain.poll_ready();
     });
-    asc_sync_data_barrier(DSB_DDR);
 #else
     if constexpr (kSentinel) {
         // Drain issued shared Linear2 tasks before MTE3 drain so AIV0 leaves the quiet-phase gate immediately.
@@ -2235,8 +2257,6 @@ __aicore__ inline void aiv1_epilogue_comm(__gm__ uint8_t* buffer, __gm__ rmsnorm
         }
         return epi.phase == sched::BlockPhase::kDone;
     });
-    if constexpr (kSentinel)
-        asc_sync_data_barrier(DSB_DDR);
 #endif
 }
 
