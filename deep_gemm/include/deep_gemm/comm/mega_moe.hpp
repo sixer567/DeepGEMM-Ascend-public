@@ -158,7 +158,7 @@ void build_metadata(__gm__ uint8_t* buffer, uint32_t num_tokens, uint32_t rank_i
     alignas(32) __ubuf__ uint64_t ub_meta_bank[4];
     if constexpr (kLowLatency) {
         if (thread_idx == 0)
-            ub_meta_bank[0] = (asc_ldcg(&kWorkspace.retired.get_ptr(buffer)->epoch) + 1ull) & 1ull;
+            ub_meta_bank[0] = (asc_ldcg(&kWorkspace.retired.get_ptr(buffer)->combine_state) & layout::RetiredState::kBank1) == 0 ? 1ull : 0ull;
         asc_syncthreads();
     }
     const uint64_t meta_bank = kLowLatency ? ub_meta_bank[0] : 0ull;
@@ -181,11 +181,13 @@ void build_metadata(__gm__ uint8_t* buffer, uint32_t num_tokens, uint32_t rank_i
         const uint32_t dst_rank_end = simt::ceil_div(expert_end, kNumExpertsPerRank);
         // Overlap peer retirement checks with local route staging.
         if (thread_idx < kNumThreadsPerWarp) {
-            // Previous peer completion retires metadata reads; growth still needs full retirement.
+            // A layout or mode switch waits for peer retirement before reusing receive controls.
             const auto previous = __builtin_bit_cast(layout::RetiredState,
                                                      asc_ldcg(reinterpret_cast<__gm__ ulong4*>(kWorkspace.retired.get_ptr(buffer))));
             next_epoch = previous.epoch + 1;
-            const bool metadata_reusable = previous.num_experts == kConfig.num_experts and
+            const bool previous_normal = (previous.combine_state & layout::RetiredState::kNormalCombine) != 0;
+            const bool metadata_reusable = previous_normal == (not kLowLatency) and
+                previous.num_experts == kConfig.num_experts and
                 kWorkspace.src_token_metadata.offset + kConfig.num_src_indices * sizeof(uint64_t) <= previous.metadata_end;
             // In URMA sentinel mode, expert_recv_count, fast_src_metadata, and combine_input are all double-buffered by
             // (epoch & 1), so steady-state metadata_reusable=true needs zero cross-rank peer-epoch polling.

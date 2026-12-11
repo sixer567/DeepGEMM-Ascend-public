@@ -177,6 +177,7 @@ struct Jetty {
             const auto remote = peer_channel->remoteBufferAddr[0].bufferInfo.rma;
             const auto context = peer_channel->sqContextAddr[AscendC::HCOMM_URMA_DEFAULT_QP_IDX].contextInfo.ubJfs;
             assert(remote.addr != 0 and remote.size != 0);
+            assert(remote.addr % 512 == 0);
             peer.tp_token = static_cast<uint64_t>(context.tpID) | (1ULL << 24) |
                             (static_cast<uint64_t>(remote.protectionInfo.memInfo.ub.tokenId) << 32);
             peer.token_value = remote.protectionInfo.memInfo.ub.tokenValue;
@@ -218,6 +219,7 @@ struct Jetty {
         assert(head - state->start_head < state->sq_depth - 4);
         const auto& peer = state->peers[peer_idx];
         assert(dst_offset <= peer.size and num_bytes <= peer.size - dst_offset);
+        assert((peer.base + dst_offset) % 512 == 0 and reinterpret_cast<uint64_t>(src) % 512 == 0 and num_bytes % 512 == 0);
         const auto wqe = wqe_stages + (static_cast<uint64_t>(stage_idx) * kNumWQEPerStage + num_written_wqes) * kNumWQEBBBytes / sizeof(uint64_t);
         const uint32_t slot_idx = head & (state->sq_depth - 1);
         const uint64_t owner = static_cast<uint64_t>((head & state->sq_depth) == 0) << 31;
