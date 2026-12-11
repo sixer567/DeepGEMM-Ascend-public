@@ -740,15 +740,18 @@ __aicore__ __forceinline__ void combine_reduce(__gm__ uint8_t* buffer, __gm__ rm
             }
         }
 
-        // The inactive bank belongs to the previous call. A smaller draft
-        // must also rearm slots written by its target predecessor.
+        // The inactive bank uses the preceding view's row and slot strides.
         if ((aiv_idx & 1u) == 0 and prev_tokens > 0) {
             const uint32_t core_idx = aiv_idx >> 1;
-            const uint32_t reset_tokens = min(prev_tokens, kWorkspace.combine_geometry.tokens);
-            const uint32_t reset_chunk = ceil_div(reset_tokens, kNumAICores);
-            const uint32_t reset_tok_begin = min(core_idx * reset_chunk, reset_tokens);
-            const uint32_t reset_tok_end = min(reset_tok_begin + reset_chunk, reset_tokens);
+            const uint32_t reset_chunk = ceil_div(prev_tokens, kNumAICores);
+            const uint32_t reset_tok_begin = core_idx * reset_chunk;
+            const uint32_t reset_tok_end = min(reset_tok_begin + reset_chunk, prev_tokens);
             if (reset_tok_begin < reset_tok_end) {
+                const auto retired_geometry = kWorkspace.retired_combine_geometry.get_ptr(buffer);
+                const uint32_t prev_topk = asc_load_dev(&retired_geometry->topk);
+                const uint32_t prev_capacity = asc_load_dev(&retired_geometry->tokens);
+                const uint32_t prev_hidden = asc_load_dev(&retired_geometry->hidden);
+
                 static_assert(kSentinelStatusBytes >= sizeof(vector_uint32_t) and
                               kSentinelStatusBytes % kDataBlockBytes == 0 and
                               kSentinelHeaderBytes >= kSentinelStatusBytes + sizeof(vector_uint32_t));
@@ -767,16 +770,17 @@ __aicore__ __forceinline__ void combine_reduce(__gm__ uint8_t* buffer, __gm__ rm
                 constexpr uint32_t kSentinelChunkBytes = (not kRMSNorm and kResetRowBytes % kL2SectorBytes == 0) ? kL2SectorBytes : static_cast<uint32_t>(sizeof(vector_uint32_t));
                 constexpr uint32_t kSentinelWriteBytes = (not kRMSNorm and kResetRowBytes % kL2SectorBytes == 0) ? kDataBlockBytes : static_cast<uint32_t>(sizeof(vector_uint32_t));
 #endif
-                constexpr uint32_t kChunksPerRow = kResetRowBytes / kSentinelChunkBytes;
-                constexpr uint32_t kMaxBurstRows = 65535u / kChunksPerRow;
-                for (uint32_t reset_slot = 0; reset_slot < kWorkspace.combine_geometry.topk; ++ reset_slot) {
-                    for (uint32_t tok = reset_tok_begin; tok < reset_tok_end; tok += kMaxBurstRows) {
-                        const uint32_t rows = min(reset_tok_end - tok, kMaxBurstRows);
-                        const uint64_t m_idx = static_cast<uint64_t>(reset_slot) * kWorkspace.combine_geometry.tokens + tok;
-                        const auto dst = reinterpret_cast<__gm__ uint8_t*>(inactive_combine_input + m_idx * kWorkspace.combine_geometry.hidden) +
-                                         (kSentinelChunkBytes - kSentinelWriteBytes);
-                        asc_copy_ub2gm_align(dst, ub_sentinel_block.ptr(),
-                                             static_cast<uint16_t>(rows * kChunksPerRow), kSentinelWriteBytes,
+                const uint32_t chunks_per_row = prev_hidden * sizeof(bfloat16_t) / kSentinelChunkBytes;
+                const uint32_t num_chunks = (reset_tok_end - reset_tok_begin) * chunks_per_row;
+                constexpr uint32_t kMaxBursts = 65535;
+                for (uint32_t slot = 0; slot < prev_topk; ++slot) {
+                    const uint64_t row = static_cast<uint64_t>(slot) * prev_capacity + reset_tok_begin;
+                    const auto dst = reinterpret_cast<__gm__ uint8_t*>(inactive_combine_input + row * prev_hidden) +
+                                     (kSentinelChunkBytes - kSentinelWriteBytes);
+                    for (uint32_t chunk = 0; chunk < num_chunks; chunk += kMaxBursts) {
+                        const uint16_t bursts = static_cast<uint16_t>(min(num_chunks - chunk, kMaxBursts));
+                        asc_copy_ub2gm_align(dst + static_cast<uint64_t>(chunk) * kSentinelChunkBytes,
+                                             ub_sentinel_block.ptr(), bursts, kSentinelWriteBytes,
                                              asc_store_l2_cache_mode::NOTALLOC_CLEAN, kSentinelChunkBytes, 0);
                     }
                 }
@@ -1282,15 +1286,16 @@ __aicore__ inline void aic_gemm_pipeline(__gm__ uint8_t* buffer, uint32_t num_to
             asc_store_dev(kWorkspace.pod_v4_schedule_ready.get_ptr(buffer), uint32_t{0});
         const uint64_t epoch = asc_load_dev(kWorkspace.dispatch_epoch.get_ptr(buffer));
         const auto retired = kWorkspace.retired.get_ptr(buffer);
-        // Publish the epoch after recording the preceding metadata extent and active token count.
+        // Publish the epoch after recording the preceding metadata and Combine extents.
         asc_store_dev(&retired->num_experts, uint64_t{kConfig.num_experts});
         asc_store_dev(&retired->metadata_end, kWorkspace.src_token_metadata.offset + kConfig.num_src_indices * sizeof(uint64_t));
-        constexpr bool same_pitch = kWorkspace.combine_geometry.tokens == kConfig.num_max_tokens_per_rank and
-                                    kWorkspace.combine_geometry.hidden == kConfig.hidden;
-        // A different slot pitch can dirty rows outside the prefix of every
-        // reserved slot. In that case rearm the full bank on the next call.
-        const uint32_t dirty_tokens = (same_pitch or num_tokens == 0) ? num_tokens : kWorkspace.combine_geometry.tokens;
-        asc_store_dev(&retired->prev_tokens, uint64_t{kSentinel ? dirty_tokens : 0u});
+        if constexpr (kSentinel) {
+            const auto geometry = kWorkspace.retired_combine_geometry.get_ptr(buffer);
+            asc_store_dev(&geometry->topk, kConfig.num_topk);
+            asc_store_dev(&geometry->tokens, kConfig.num_max_tokens_per_rank);
+            asc_store_dev(&geometry->hidden, kConfig.hidden);
+        }
+        asc_store_dev(&retired->prev_tokens, uint64_t{kSentinel ? num_tokens : 0u});
         asc_store_dev(&retired->epoch, epoch);
     }
     asc_sync_data_barrier(DSB_DDR);

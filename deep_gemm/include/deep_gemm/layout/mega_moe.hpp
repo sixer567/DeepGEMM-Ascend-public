@@ -267,7 +267,9 @@ public:
     // Control and count snapshots have fixed positions across payload layouts
     uint64_t next_offset = 0;
     Buffer<uint64_t, kL2SectorBytes> dispatch_epoch{next_offset, 1};
-    Buffer<RetiredState, kL2SectorBytes> retired{next_offset, 1};
+    Buffer<RetiredState> retired{next_offset, 1, kL2SectorBytes};
+    // Share the retired state's control sector.
+    Buffer<CombineGeometry> retired_combine_geometry{next_offset, 1, alignof(CombineGeometry)};
     Buffer<uint64_t, kL2SectorBytes> combine_ready_prefix{next_offset, kNumMaxRanks};
     // Zero means absent; kCountArrivalBit | count publishes a record set, including count zero.
     // Double-buffered by (epoch & 1) in URMA sentinel mode so metadata_reusable=true stays race-free without end alignment.
