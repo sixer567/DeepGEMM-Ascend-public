@@ -879,6 +879,10 @@ __aicore__ __forceinline__ void combine_reduce(__gm__ uint8_t* buffer, __gm__ rm
         });
         timer.end(AIV_FINAL_REDUCE_POLL);
 
+        // Ordinary Combine uses bank 0. Overlap dirty bank 1 reset with the cross-rank wait.
+        if (previous_combine & layout::RetiredState::kBank1)
+            reset_previous_combine_bank<kWorkspace>(buffer, aiv_idx, previous_combine);
+
         // Empty ranks also wait for peer writes before the next invocation reuses scratch
         timer.start(AIV_FINAL_CROSS_RANK_WAIT);
         for (uint32_t peer_idx = aiv_idx; peer_idx < kConfig.num_ranks; peer_idx += kNumAIVs) {
@@ -893,10 +897,6 @@ __aicore__ __forceinline__ void combine_reduce(__gm__ uint8_t* buffer, __gm__ rm
             });
         }
         timer.end(AIV_FINAL_CROSS_RANK_WAIT);
-
-        // Ordinary Combine uses bank 0. Retire a dirty bank 1 before the next low-latency call.
-        if (previous_combine & layout::RetiredState::kBank1)
-            reset_previous_combine_bank<kWorkspace>(buffer, aiv_idx, previous_combine);
     }
 }
 
