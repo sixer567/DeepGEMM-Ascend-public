@@ -172,6 +172,15 @@ __aicore__ constexpr auto make_reduce_buffer(uint32_t addr = 0, uint32_t end_add
 }
 
 template <const auto& kWorkspace>
+__aicore__ constexpr uint32_t sentinel_reduce_owner_count() {
+#if !DEEP_GEMM_COMBINE_URMA
+    if constexpr (kWorkspace.config.num_ranks == 64 and kWorkspace.config.num_max_tokens_per_rank <= 2 * kNumAIVs)
+        return kNumAICores;
+#endif
+    return kNumAIVs;
+}
+
+template <const auto& kWorkspace>
 __aicore__ constexpr uint32_t combine_meta_row_bytes() {
     return aligned(static_cast<uint32_t>(kWorkspace.config.num_topk * sizeof(uint32_t)), kDataBlockBytes);
 }
@@ -293,6 +302,7 @@ __aicore__ inline bool advance_combine_reduce(__gm__ uint8_t* buffer, __gm__ rms
         static_assert(kNumInputs < 32, "Preload bitmask requires fewer than 32 inputs");
         if constexpr (kSentinel) {
             static_assert(kPreloadStages <= kSentinelStatusBytes / sizeof(uint16_t));
+            constexpr uint32_t kOwners = sentinel_reduce_owner_count<kWorkspace>();
             constexpr uint32_t kRoutedMask = (1u << kConfig.num_topk) - 1u;
             constexpr uint64_t kRowBytes = kConfig.hidden * sizeof(bfloat16_t);
             constexpr uint64_t kRouteStrideBytes = static_cast<uint64_t>(kConfig.num_max_tokens_per_rank) * kRowBytes;
@@ -314,13 +324,13 @@ __aicore__ inline bool advance_combine_reduce(__gm__ uint8_t* buffer, __gm__ rms
                     pending.meta_waiting = false;
                 }
                 if (pending.meta_pos == pending.meta_loaded) {
-                    const uint32_t rem_to_load = ceil_div(num_tokens - state.token_idx, kNumAIVs);
+                    const uint32_t rem_to_load = ceil_div(num_tokens - state.token_idx, kOwners);
                     const uint32_t batch = min(rem_to_load, kCombinePendingWindow);
                     asc_copy_gm2ub_align(ub_token_meta,
                                          kWorkspace.token_dst_metadata.get_ptr(buffer, state.token_idx * kConfig.num_topk),
                                          batch, kConfig.num_topk * sizeof(uint32_t), 0, 0, false,
                                          asc_load_l2_cache_mode::NOTALLOC_KEEP,
-                                         static_cast<uint64_t>(kNumAIVs) * kConfig.num_topk * sizeof(uint32_t), kMetaRowBytes);
+                                         static_cast<uint64_t>(kOwners) * kConfig.num_topk * sizeof(uint32_t), kMetaRowBytes);
                     notify<PIPE_MTE2, PIPE_S>(kTokenMetaFull);
                     wait<PIPE_MTE2, PIPE_S>(kTokenMetaFull);
                     pending.meta_loaded = batch;
@@ -337,7 +347,7 @@ __aicore__ inline bool advance_combine_reduce(__gm__ uint8_t* buffer, __gm__ rms
                 const uint32_t routed_valid = valid & kRoutedMask;
                 // Streaming-First skips tail probes when tokens are arriving/ready; any miss auto-downgrades to batched 2D MTE2 flag probe.
                 pending.items[pending.count ++] = {state.token_idx, valid, pending.speculative ? 0u : routed_valid};
-                state.token_idx += kNumAIVs;
+                state.token_idx += kOwners;
             };
             // Refill only up to kPreloadStages upfront so MTE2 starts immediately; grow out-of-order window lazily on stalls.
             while (pending.count < kPreloadStages and state.token_idx < num_tokens)
@@ -741,6 +751,12 @@ __aicore__ __forceinline__ void combine_reduce(__gm__ uint8_t* buffer, __gm__ rm
         } pending{};
         pending.speculative = true;
         if constexpr (kPreloadStages > 0) {
+            constexpr uint32_t kOwners = sentinel_reduce_owner_count<kWorkspace>();
+            if constexpr (kOwners == kNumAICores) {
+                // AIV0 can receive while its sibling drains MTE writes and publishes shared GMM2.
+                reduce.token_idx = (aiv_idx & 1u) == 0 ? aiv_idx / 2 : num_tokens;
+                reduce.num_remaining_tokens = reduce.token_idx < num_tokens ? ceil_div(num_tokens - reduce.token_idx, kOwners) : 0;
+            }
             if (reduce.num_remaining_tokens > 0) {
                 const uint32_t batch = min(reduce.num_remaining_tokens, kCombinePendingWindow);
                 notify<PIPE_MTE3, PIPE_MTE2>(kTokenMetaUBEmpty);
@@ -749,7 +765,7 @@ __aicore__ __forceinline__ void combine_reduce(__gm__ uint8_t* buffer, __gm__ rm
                                      kWorkspace.token_dst_metadata.get_ptr(buffer, reduce.token_idx * kConfig.num_topk),
                                      batch, kConfig.num_topk * sizeof(uint32_t), 0, 0, false,
                                      asc_load_l2_cache_mode::NOTALLOC_KEEP,
-                                     static_cast<uint64_t>(kNumAIVs) * kConfig.num_topk * sizeof(uint32_t), kMetaRowBytes);
+                                     static_cast<uint64_t>(kOwners) * kConfig.num_topk * sizeof(uint32_t), kMetaRowBytes);
                 notify<PIPE_MTE2, PIPE_S>(kTokenMetaFull);
                 pending.meta_loaded = batch;
                 pending.meta_waiting = true;
@@ -2559,7 +2575,7 @@ __global__ __mix__(1, 2) void mega_moe_impl(__gm__ rmsnorm_type* output, __gm__ 
             core_idx, ub_offsets, cumulative_local_expert_recv_stats);
     }
 
-    // Both AIVs own round-robin tokens and reduce as their producers finish
+    // Start with round-robin ownership for early reduction and the general final path.
     constexpr bool kSentinel = kLowLatency and kUseSentinelCombine;
     const uint64_t current_epoch = kSentinel ? (asc_load_dev(&kWorkspace.retired.get_ptr(buffer)->epoch) + 1ull) : 0ull;
     const uint64_t active_bank = kSentinel ? (current_epoch & 1ull) : 0ull;
