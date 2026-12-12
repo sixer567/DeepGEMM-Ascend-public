@@ -375,7 +375,7 @@ def test(local_rank, args):
     (hidden, intermediate), experts, topk, tokens, shared, capacity, _ = max(args.configs, key=buffer_key)
     base = deep_gemm.SymmBuffer(
         group, experts, max(tokens, 1) if capacity is None else capacity, topk, hidden, intermediate,
-        num_shared_experts=shared)
+        num_shared_experts=shared, remote_mte_percent=args.remote_mte_percent)
     timer = allocate_timer(base.buffer.device) if args.profile_timer or args.timer_dir is not None else None
     clock_align = ClockAlign(group, args.clock_align_lead_us) if args.clock_align else None
     case_width = len(str(len(args.configs)))
@@ -491,6 +491,7 @@ if __name__ == '__main__':
 
     # Resource settings
     parser.add_argument('--num-processes', type=int, default=8)
+    parser.add_argument('--remote-mte-percent', type=int, default=0, help='percent of URMA-eligible LL Combine rows sent by MTE')
 
     # H/I pair by position; singleton lists broadcast, other model lists form a Cartesian product
     parser.add_argument('--hidden', type=int, nargs='+', default=[5120, 7168])

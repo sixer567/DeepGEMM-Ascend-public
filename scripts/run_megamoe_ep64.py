@@ -115,6 +115,8 @@ def launch(args, output, code):
                     '--routing', args.routing, '--low-latency', str(args.low_latency),
                     '--skip-baseline',
                     '--num-tokens', *map(str, args.num_tokens)]
+            if args.remote_mte_percent:
+                test += ['--remote-mte-percent', str(args.remote_mte_percent)]
             if os.environ.get('MEGAMOE_EP64_RESTRICTED_SSH') != '1':
                 test += ['--clock-align', str(args.clock_align), '--clock-align-lead-us', str(args.clock_align_lead_us)]
             if args.measure_timer:
@@ -273,6 +275,7 @@ def verify(args, output):
 
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
+    parser.add_argument('--remote-mte-percent', type=int, default=0, help='percent of URMA-eligible LL Combine rows sent by MTE')
     parser.add_argument('--timer', type=int, choices=[0, 1], default=0,
                         help='0: 30 uninstrumented msprof launches; 1: trace the 11th timer-on launch per case')
     parser.add_argument('--hosts', nargs='+', default=HOSTS, help='node 0 (this machine) first, then SSH hosts')

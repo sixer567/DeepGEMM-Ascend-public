@@ -38,7 +38,9 @@ class SymmBuffer:
     Registered allocations stay in the pool until process exit; destroy() does not free HBM.
     Allocation order and buffer/handle owner lifetimes must match across ranks.
     Use base to share one allocation across sequential configurations.
-    LL Combine uses URMA V0. Each root prepares channels collectively before graph capture.
+    remote_mte_percent selects the share of URMA-eligible LL Combine rows sent by MTE.
+    Set it on the root buffer, identically on all ranks. The default (0) uses URMA V0.
+    Each root prepares channels collectively before graph capture.
     Views share the root handle and its channels.
     Data views borrow memory: keep a SymmBuffer owner alive until all accesses complete.
     Views become invalid when the last owner releases its lease, even if the views are retained
@@ -52,7 +54,7 @@ class SymmBuffer:
                  mma_type: str = 'fp8xfp4',
                  activation: str = 'swiglu',
                  base: 'SymmBuffer | None' = None,
-                 *, input_dtype: torch.dtype | None = None):
+                 *, input_dtype: torch.dtype | None = None, remote_mte_percent: int | None = None):
         assert mma_type == 'fp8xfp4', 'Ascend MegaMoE currently supports only fp8xfp4'
         assert activation == 'swiglu', 'Ascend MegaMoE currently supports only swiglu'
         if input_dtype is None:
@@ -80,9 +82,12 @@ class SymmBuffer:
         if base is None:
             rank_idx = group.rank()
             self.handle = _C.SymmBuffer(rank_idx, group.size(),
-                                        group._get_backend(torch.device('npu')).get_hccl_comm_name(rank_idx), num_bytes)
+                                        group._get_backend(torch.device('npu')).get_hccl_comm_name(rank_idx), num_bytes,
+                                        0 if remote_mte_percent is None else remote_mte_percent)
             self.buffer = self.handle.buffer
         else:
+            if remote_mte_percent is not None:
+                raise ValueError('Set remote_mte_percent on the root SymmBuffer')
             assert base.buffer is not None and base.handle is not None and base.group is group, 'Cannot reuse an invalid symmetric buffer'
             assert num_bytes <= base.buffer.nbytes, f'Requires {num_bytes} bytes, but the base buffer has {base.buffer.nbytes}'
             # Shared scratch must be used in order, with inputs refilled for each layout
@@ -246,7 +251,7 @@ def fp8_fp4_mega_moe(y: torch.Tensor,
     `low_latency=True` requires `y.size(0) <= 4096` with unique experts per token.
     Pass a rank-local buffer from `deep_gemm.mega.timer.allocate_timer(y.device)`
     to record a pipeline trace. Keep it alive until stream completion.
-    Explicit and automatically selected LL use URMA V0 on EP8/16/32/64.
+    Explicit and automatically selected LL use the root's Combine transport split on EP8/16/32/64.
     Non-LL uses MTE. Other group sizes support non-LL only.
     `before_launch` runs after JIT compilation and immediately before the fused
     launch, allowing a caller to enqueue clock alignment on the current stream.

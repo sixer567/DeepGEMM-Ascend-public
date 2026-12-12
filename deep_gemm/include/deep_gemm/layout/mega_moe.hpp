@@ -14,6 +14,18 @@ constexpr uint32_t kNumCompletionMBlocks = 16;
 constexpr uint32_t kNumProgressShards = 4;
 constexpr uint8_t kMetadataPrefixesReady = 1, kMetadataComplete = 2;
 constexpr uint32_t kNumMaxRanks = 256, kNumMaxExperts = 1024, kNumMaxLocalExperts = 512;
+constexpr uint32_t kFullPercent = 100;
+
+// Apportion CTP-eligible rows on each owner; its phase stays in a register.
+template <uint32_t kMtePercent>
+constexpr __aicore__ bool combine_send_urma(bool has_peer, uint32_t& phase) {
+    if constexpr (kMtePercent == 0)
+        return has_peer;
+    phase += has_peer ? kMtePercent : 0;
+    const bool send_mte = phase >= kFullPercent;
+    phase -= send_mte ? kFullPercent : 0;
+    return has_peer and not send_mte;
+}
 
 constexpr __aicore__ bool supports_combine_urma(uint32_t num_ranks) {
     return num_ranks == 8 or num_ranks == 16 or num_ranks == 32 or num_ranks == 64;

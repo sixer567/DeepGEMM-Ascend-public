@@ -52,9 +52,12 @@ struct SymmBuffer {
     std::vector<int64_t> buffer_ptrs;
     std::shared_ptr<HCCLSymmetricBuffer> allocation;
     torch::Tensor combine_urma_rows;
+    const uint32_t remote_mte_percent;
 
-    SymmBuffer(uint32_t rank_idx, uint32_t num_ranks, const std::string& hccl_group_name, int64_t num_bytes) {
+    SymmBuffer(uint32_t rank_idx, uint32_t num_ranks, const std::string& hccl_group_name, int64_t num_bytes,
+               uint32_t remote_mte_percent): remote_mte_percent(remote_mte_percent) {
         DJ_HOST_ASSERT(num_bytes > 0 and num_ranks > 0 and rank_idx < num_ranks);
+        DJ_HOST_ASSERT(remote_mte_percent <= layout::kFullPercent);
         allocation = HCCLSymmetricBuffer::acquire(hccl_group_name, rank_idx, num_ranks, num_bytes);
         int32_t device_idx;
         DJ_ACL_CHECK(aclrtGetDevice(&device_idx));
@@ -288,6 +291,7 @@ static void fp8_fp4_mega_moe(
         .rms_weight = rms_weight.has_value() ? rms_weight->data_ptr() : nullptr,
         .rms_eps = rms_eps.value_or(0.0f),
         .low_latency = low_latency,
+        .remote_mte_percent = handle.remote_mte_percent,
         .timer = timer.has_value() ? timer->data_ptr<int64_t>() : nullptr,
         .urma_channels = handle.combine_urma_rows.defined() ? handle.allocation->urma->device_channels : nullptr,
         .urma_rows = handle.combine_urma_rows.defined() ? handle.combine_urma_rows.data_ptr<int32_t>() : nullptr,
@@ -298,8 +302,9 @@ static void fp8_fp4_mega_moe(
 static void register_apis(py::module_& m) {
     m.attr("_mega_moe_block_n") = layout::BLOCK_N;
     py::class_<SymmBuffer>(m, "SymmBuffer")
-        .def(py::init<uint32_t, uint32_t, const std::string&, int64_t>(),
-             py::arg("rank_idx"), py::arg("num_ranks"), py::arg("hccl_group_name"), py::arg("num_bytes"))
+        .def(py::init<uint32_t, uint32_t, const std::string&, int64_t, uint32_t>(),
+             py::arg("rank_idx"), py::arg("num_ranks"), py::arg("hccl_group_name"), py::arg("num_bytes"),
+             py::arg("remote_mte_percent") = 0)
         .def_readonly("buffer", &SymmBuffer::buffer)
         .def("_prepare_combine_urma", &SymmBuffer::prepare_combine_urma,
              py::arg("rank_hosts") = std::vector<uint32_t>{})
