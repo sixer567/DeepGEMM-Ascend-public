@@ -105,6 +105,10 @@ __aicore__ inline uint32_t combine_window_end(__gm__ uint8_t* buffer, uint32_t b
     }
 }
 
+__aicore__ constexpr uint32_t first_local_task(uint32_t core_idx, uint32_t phase_offset) {
+    return (core_idx % kNumAICoresPerDomain + kNumAICoresPerDomain - phase_offset % kNumAICoresPerDomain) % kNumAICoresPerDomain;
+}
+
 // Replay the same routed task order on AIC and AIVs
 // Set block_phase to kNone when routed metadata is pending, or kDone when all tasks are exhausted
 template <const auto& kWorkspace, bool kLowLatency>
@@ -121,7 +125,6 @@ __aicore__ inline uint32_t take_linear_task(uint32_t num_shared_tokens, uint32_t
     const uint32_t num_shared_m_blocks = kConfig.num_shared_experts > 0 ? ceil_div(num_shared_tokens, layout::BLOCK_M) : 0;
     auto& [l1_base, l2_base, shared_l1_base, shared_l2_base] = state.task_base;
     const uint32_t domain_idx = core_idx / kNumAICoresPerDomain;
-    const uint32_t local_core_idx = core_idx % kNumAICoresPerDomain;
 
     while (true) {
         if constexpr (kConfig.pod_union_fixed_m) {
@@ -177,8 +180,7 @@ __aicore__ inline uint32_t take_linear_task(uint32_t num_shared_tokens, uint32_t
         // Partition N-blocks across locality domains; distribute each domain's tasks cyclically.
         const uint32_t phase_offsets[]{num_shared_l1_tasks, num_shared_l1_tasks + num_l1_tasks, 0, num_shared_l1_tasks + num_l1_tasks + num_l2_tasks};
         const uint32_t phase_idx = static_cast<uint32_t>(phase) - 1;
-        const uint32_t local_task_idx = state.task_base[phase_idx] +
-            (local_core_idx + kNumAICoresPerDomain - phase_offsets[phase_idx] % kNumAICoresPerDomain) % kNumAICoresPerDomain;
+        const uint32_t local_task_idx = state.task_base[phase_idx] + first_local_task(core_idx, phase_offsets[phase_idx]);
         state.task_base[phase_idx] += kNumAICoresPerDomain;
         if (local_task_idx < num_tasks[phase_idx]) {
             block_phase = phase;

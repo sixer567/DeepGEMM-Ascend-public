@@ -1983,6 +1983,14 @@ __aicore__ inline void aiv1_epilogue_comm(__gm__ uint8_t* buffer, __gm__ rmsnorm
         uint32_t num_completed_gemms = 0;  // Advanced by epilogue, paired with num_issued_gemms
     };
     EpilogueState epi{.expert = {.rank_idx = rank_idx}};
+#if DEEP_GEMM_COMBINE_URMA
+    constexpr bool kCheckLocalGmm2 = false;
+#else
+    constexpr bool kCheckLocalGmm2 = kSentinel and kConfig.num_ranks == 64 and kConfig.num_max_tokens_per_rank <= 128 and
+                                     kConfig.pod_union_sync == layout::PodUnionSync::kOff;
+#endif
+    constexpr uint32_t kLocalGmm2Width = kConfig.get_num_linear2_n_blocks() / kNumLocalityDomains;
+    uint32_t next_local_gmm2_task = 0;
 
     // Process Linear1 rows or wait for Linear2 stores
     const auto advance_epilogue = [&](bool routed_push_submitted) __aicore__ -> void {
@@ -1995,6 +2003,11 @@ __aicore__ inline void aiv1_epilogue_comm(__gm__ uint8_t* buffer, __gm__ rmsnorm
             asc_load_dev(kWorkspace.progress.metadata_ready.get_ptr(buffer, core_idx)) == layout::kMetadataComplete) {
             asc_sync_data_barrier(DSB_DDR);
             num_routed_m_blocks = asc_load_dev(routed_m_block_count_ptr) & layout::kCountValueMask;
+            if constexpr (kCheckLocalGmm2) {
+                const uint32_t phase_offset = num_shared_m_blocks * (kConfig.get_num_shared_linear1_n_blocks() / kNumLocalityDomains) +
+                                              num_routed_m_blocks * (kConfig.get_num_linear1_n_blocks() / kNumLocalityDomains);
+                next_local_gmm2_task = sched::first_local_task(core_idx, phase_offset);
+            }
             if constexpr (kConfig.pod_union_phases)
                 phase0_blocks = asc_load_dev(kWorkspace.pod_phase0_blocks.get_ptr(buffer));
             if constexpr (kConfig.pod_union_sync == layout::PodUnionSync::kV5) {
@@ -2121,6 +2134,8 @@ __aicore__ inline void aiv1_epilogue_comm(__gm__ uint8_t* buffer, __gm__ rmsnorm
 #endif
         } else if (not is_shared) {
             publish_block_progress(layout::kLinear2Ready, num_shared_m_blocks + pool_block_idx);
+            if constexpr (kCheckLocalGmm2)
+                next_local_gmm2_task += kNumAICoresPerDomain;
         } else {
             const uint32_t local_n = num_n_blocks / kNumLocalityDomains;
             const uint32_t local_task_idx = pool_block_idx * local_n + (epi.task_idx % num_n_blocks) % local_n;
@@ -2143,6 +2158,11 @@ __aicore__ inline void aiv1_epilogue_comm(__gm__ uint8_t* buffer, __gm__ rmsnorm
     const auto advance_combine_push = [&]() __aicore__ {
         if (push.pool_block_idx == num_routed_m_blocks)
             return;
+        if constexpr (kCheckLocalGmm2) {
+            // This block still needs our own FIX completion. Poll the GM shards only after publishing it.
+            if (next_local_gmm2_task < (push.pool_block_idx + 1) * kLocalGmm2Width)
+                return;
+        }
         if (push.m_idx_in_block == core_idx and not comm::is_block_ready<kWorkspace>(
                 buffer, layout::kLinear2Ready, num_shared_m_blocks + push.pool_block_idx,
                 kConfig.get_num_linear2_n_blocks())) {
