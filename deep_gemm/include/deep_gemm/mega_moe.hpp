@@ -763,11 +763,22 @@ __aicore__ __forceinline__ void combine_reduce(__gm__ uint8_t* buffer, __gm__ rm
         // must also rearm slots written by its target predecessor.
         if ((aiv_idx & 1u) == 0 and prev_tokens > 0) {
             const uint32_t core_idx = aiv_idx >> 1;
-            const uint32_t reset_tokens = min(prev_tokens, kWorkspace.combine_geometry.tokens);
-            const uint32_t reset_chunk = ceil_div(reset_tokens, kNumAICores);
-            const uint32_t reset_tok_begin = min(core_idx * reset_chunk, reset_tokens);
-            const uint32_t reset_tok_end = min(reset_tok_begin + reset_chunk, reset_tokens);
-            if (reset_tok_begin < reset_tok_end) {
+            uint32_t rows_per_slot = min(prev_tokens, kWorkspace.combine_geometry.tokens);
+            uint32_t reset_slots = kWorkspace.combine_geometry.topk;
+#if !DEEP_GEMM_COMBINE_URMA
+            if constexpr (not kRMSNorm and kConfig.num_ranks == 64 and kConfig.num_max_tokens_per_rank <= 128 and
+                          kWorkspace.combine_geometry.tokens <= 128 and kWorkspace.combine_geometry.topk <= 32) {
+                // A full previous bank has no gaps between slots. Divide its contiguous rows across AIV0 cores.
+                if (rows_per_slot == kWorkspace.combine_geometry.tokens) {
+                    rows_per_slot *= reset_slots;
+                    reset_slots = 1;
+                }
+            }
+#endif
+            const uint32_t reset_chunk = ceil_div(rows_per_slot, kNumAICores);
+            const uint32_t reset_row_begin = min(core_idx * reset_chunk, rows_per_slot);
+            const uint32_t reset_row_end = min(reset_row_begin + reset_chunk, rows_per_slot);
+            if (reset_row_begin < reset_row_end) {
                 static_assert(kSentinelStatusBytes >= sizeof(vector_uint32_t) and
                               kSentinelStatusBytes % kDataBlockBytes == 0 and
                               kSentinelHeaderBytes >= kSentinelStatusBytes + sizeof(vector_uint32_t));
@@ -788,10 +799,10 @@ __aicore__ __forceinline__ void combine_reduce(__gm__ uint8_t* buffer, __gm__ rm
 #endif
                 constexpr uint32_t kChunksPerRow = kResetRowBytes / kSentinelChunkBytes;
                 constexpr uint32_t kMaxBurstRows = 65535u / kChunksPerRow;
-                for (uint32_t reset_slot = 0; reset_slot < kWorkspace.combine_geometry.topk; ++ reset_slot) {
-                    for (uint32_t tok = reset_tok_begin; tok < reset_tok_end; tok += kMaxBurstRows) {
-                        const uint32_t rows = min(reset_tok_end - tok, kMaxBurstRows);
-                        const uint64_t m_idx = static_cast<uint64_t>(reset_slot) * kWorkspace.combine_geometry.tokens + tok;
+                for (uint32_t reset_slot = 0; reset_slot < reset_slots; ++ reset_slot) {
+                    for (uint32_t row = reset_row_begin; row < reset_row_end; row += kMaxBurstRows) {
+                        const uint32_t rows = min(reset_row_end - row, kMaxBurstRows);
+                        const uint64_t m_idx = static_cast<uint64_t>(reset_slot) * kWorkspace.combine_geometry.tokens + row;
                         const auto dst = reinterpret_cast<__gm__ uint8_t*>(inactive_combine_input + m_idx * kWorkspace.combine_geometry.hidden) +
                                          (kSentinelChunkBytes - kSentinelWriteBytes);
                         asc_copy_ub2gm_align(dst, ub_sentinel_block.ptr(),
