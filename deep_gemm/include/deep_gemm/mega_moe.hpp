@@ -2236,14 +2236,19 @@ __aicore__ inline void aiv1_epilogue_comm(__gm__ uint8_t* buffer, __gm__ rmsnorm
                               rows, kConfig.hidden, uint64_t{kNumAICores} * kRowBytes, asc_load_l2_cache_mode::NOTALLOC_DROP);
                 notify<PIPE_MTE2, PIPE_MTE3>(kPushBankFull, bank);
                 wait<PIPE_MTE2, PIPE_MTE3>(kPushBankFull, bank);
-                for (uint32_t i = 0; i < rows; ++i) {
-                    const uint32_t metadata = load_return_route(m_idx_in_block + i * kNumAICores);
+                // Stagger the first destination across senders while each bank stays in source-row order.
+                const uint32_t send_phase = (rank_idx + pool_block_idx) % kMaxRowsPerPushBank;
+                uint32_t bank_row = send_phase * rows / kMaxRowsPerPushBank;
+                for (uint32_t sent = 0; sent < rows; ++sent) {
+                    const uint32_t metadata = load_return_route(m_idx_in_block + bank_row * kNumAICores);
                     const uint64_t dst_row = metadata & 0x00ffffffu;
                     const auto dst = layout::SymBuffer::map(
                         kWorkspace.combine_input.get_ptr(buffer, active_bank_elems + dst_row * kConfig.hidden),
                         metadata >> 24, ub_offsets.ptr());
-                    copy_ub_to_gm(dst, ub_rows + i * kConfig.hidden, 1, kConfig.hidden, kRowBytes,
+                    copy_ub_to_gm(dst, ub_rows + bank_row * kConfig.hidden, 1, kConfig.hidden, kRowBytes,
                                   asc_store_l2_cache_mode::NOTALLOC_CLEAN);
+                    if (++bank_row == rows)
+                        bank_row = 0;
                 }
                 notify<PIPE_MTE3, PIPE_MTE2>(kPushBankEmpty, bank);
                 push.stage_idx = (bank + 1u) % kNumPushBanks;
