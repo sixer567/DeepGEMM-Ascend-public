@@ -43,11 +43,12 @@ static void launch_mega_moe(const MegaMoEArgs& args) {
                                       args.urma_channels != nullptr and args.urma_rows != nullptr),
                    "LL Combine requires prepared URMA V0 channels on EP8/16/32/64");
     const bool interleave_nz = is_low_latency and args.num_tokens <= 32;
-    const uint32_t mte_percent = is_low_latency ? args.remote_mte_percent : 0;
+    constexpr auto full_percent = mega_moe::layout::kFullPercent;
+    const uint32_t mte_cores = is_low_latency ? (args.remote_mte_percent * kNumAICores + full_percent / 2) / full_percent : 0;
     const auto code = std::format(R"(
 #define DEEP_GEMM_NATIVE_A4 {}
 #define DEEP_GEMM_COMBINE_URMA {}
-#define DEEP_GEMM_REMOTE_MTE_PERCENT {}
+#define DEEP_GEMM_REMOTE_MTE_CORES {}
 #include <deep_gemm/mega_moe.hpp>
 
 static void __instantiate() {{
@@ -55,7 +56,7 @@ static void __instantiate() {{
 }}
 
 )",
-        config.native_a4 ? 1 : 0, is_low_latency and mte_percent < mega_moe::layout::kFullPercent ? 1 : 0, mte_percent,
+        config.native_a4 ? 1 : 0, is_low_latency and mte_cores < kNumAICores ? 1 : 0, mte_cores,
         config.num_ranks, config.num_experts, config.num_shared_experts, config.num_max_tokens_per_rank,
         config.num_topk, config.hidden, config.intermediate_hidden,
         is_low_latency, workspace.num_max_progress_blocks,

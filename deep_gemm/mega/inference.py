@@ -38,7 +38,7 @@ class SymmBuffer:
     Registered allocations stay in the pool until process exit; destroy() does not free HBM.
     Allocation order and buffer/handle owner lifetimes must match across ranks.
     Use base to share one allocation across sequential configurations.
-    remote_mte_percent selects the share of URMA-eligible LL Combine rows sent by MTE.
+    remote_mte_percent selects the share of LL Combine send cores using MTE for remote rows, rounded to the nearest core.
     Set it on the root buffer, identically on all ranks. The default (0) uses URMA V0.
     Each root prepares channels collectively before graph capture.
     Views share the root handle and its channels.

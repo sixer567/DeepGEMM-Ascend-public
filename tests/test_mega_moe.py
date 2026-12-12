@@ -491,7 +491,7 @@ if __name__ == '__main__':
 
     # Resource settings
     parser.add_argument('--num-processes', type=int, default=8)
-    parser.add_argument('--remote-mte-percent', type=int, default=0, help='percent of URMA-eligible LL Combine rows sent by MTE')
+    parser.add_argument('--remote-mte-percent', type=int, default=0, help='percent of LL Combine send cores using MTE for remote rows')
 
     # H/I pair by position; singleton lists broadcast, other model lists form a Cartesian product
     parser.add_argument('--hidden', type=int, nargs='+', default=[5120, 7168])

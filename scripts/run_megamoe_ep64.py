@@ -275,7 +275,7 @@ def verify(args, output):
 
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
-    parser.add_argument('--remote-mte-percent', type=int, default=0, help='percent of URMA-eligible LL Combine rows sent by MTE')
+    parser.add_argument('--remote-mte-percent', type=int, default=0, help='percent of LL Combine send cores using MTE for remote rows')
     parser.add_argument('--timer', type=int, choices=[0, 1], default=0,
                         help='0: 30 uninstrumented msprof launches; 1: trace the 11th timer-on launch per case')
     parser.add_argument('--hosts', nargs='+', default=HOSTS, help='node 0 (this machine) first, then SSH hosts')

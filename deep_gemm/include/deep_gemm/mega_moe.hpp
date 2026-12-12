@@ -2,8 +2,8 @@
 #ifndef DEEP_GEMM_NATIVE_A4
 #define DEEP_GEMM_NATIVE_A4 0
 #endif
-#ifndef DEEP_GEMM_REMOTE_MTE_PERCENT
-#define DEEP_GEMM_REMOTE_MTE_PERCENT 0
+#ifndef DEEP_GEMM_REMOTE_MTE_CORES
+#define DEEP_GEMM_REMOTE_MTE_CORES 0
 #endif
 
 #include <deep_gemm/ascend.hpp>
@@ -347,7 +347,7 @@ __aicore__ inline bool advance_combine_reduce(__gm__ uint8_t* buffer, __gm__ rms
                 refill_one();
 
             // Continuous 3-stage ring pipeline (MTE2 || V || MTE3) with per-stage V->S checks and zero batch-drain bubbles.
-#if DEEP_GEMM_COMBINE_URMA && !DEEP_GEMM_REMOTE_MTE_PERCENT
+#if DEEP_GEMM_COMBINE_URMA && !DEEP_GEMM_REMOTE_MTE_CORES
             constexpr bool kCheck512BOnly = (kRowBytes % 512 == 0);
 #else
             constexpr bool kCheck512BOnly = false;
@@ -779,7 +779,7 @@ __aicore__ __forceinline__ void combine_reduce(__gm__ uint8_t* buffer, __gm__ rm
                 wait<PIPE_V, PIPE_MTE3>(kSentinelFillDone);
                 const auto inactive_combine_input = kWorkspace.combine_input.get_ptr(buffer, (active_bank ^ 1ull) * kWorkspace.combine_bank_elems);
                 constexpr uint32_t kResetRowBytes = kWorkspace.combine_geometry.hidden * sizeof(bfloat16_t);
-#if DEEP_GEMM_COMBINE_URMA && !DEEP_GEMM_REMOTE_MTE_PERCENT
+#if DEEP_GEMM_COMBINE_URMA && !DEEP_GEMM_REMOTE_MTE_CORES
                 constexpr uint32_t kSentinelChunkBytes = (not kRMSNorm and kResetRowBytes % 512 == 0) ? 512u : static_cast<uint32_t>(sizeof(vector_uint32_t));
                 constexpr uint32_t kSentinelWriteBytes = (not kRMSNorm and kResetRowBytes % 512 == 0) ? kDataBlockBytes : static_cast<uint32_t>(sizeof(vector_uint32_t));
 #else
@@ -1652,18 +1652,25 @@ __aicore__ inline void aiv1_epilogue_comm(__gm__ uint8_t* buffer, __gm__ rmsnorm
     static_assert(aligned(static_cast<uint32_t>(sizeof(JettyState)), kDataBlockBytes) <= layout::kJettyCacheBytesPerCore);
     static_assert(wqe_addr + (kCombineWqeRows + 1) * urma::kNumWQEBBBytes <= UBSizeBytes);
     auto jetty_state = reinterpret_cast<__ubuf__ JettyState*>(static_cast<uint64_t>(jetty_state_addr));
-    const auto jetty_cache_gm = kWorkspace.urma_jetty_cache.get_ptr(buffer, static_cast<uint64_t>(core_idx) * layout::kJettyCacheBytesPerCore);
+    // Interleave the locality domains and rotate by rank so short expert blocks share both links.
+    const uint32_t local_owner = (core_idx + rank_idx) % kNumAICoresPerDomain;
+    const bool urma_owner = local_owner * kNumLocalityDomains + core_idx / kNumAICoresPerDomain >= DEEP_GEMM_REMOTE_MTE_CORES;
     urma::Jetty<kConfig.num_ranks, 1, kCombineWqeRows + 1, kCombineWqeDone> jetty(
-        jetty_state, ub_ptr<uint64_t>(1, 1, wqe_addr).ptr(), urma_channels, rank_idx, core_idx, jetty_cache_gm);
+        jetty_state, ub_ptr<uint64_t>(1, 1, wqe_addr).ptr(), rank_idx);
+    if (urma_owner) {
+        const auto jetty_cache_gm = kWorkspace.urma_jetty_cache.get_ptr(buffer, static_cast<uint64_t>(core_idx) * layout::kJettyCacheBytesPerCore);
+        jetty.init(urma_channels, core_idx, jetty_cache_gm);
+        assert(jetty_state->completed == jetty_state->completions);
+    }
     const uint32_t batch_rows = num_tokens > 256 ? 32u : kCombineWqeRows;
     const uint32_t overlap_rows = num_tokens <= 128 ? 1u : (num_tokens <= 256 ? 4u : 16u);
-    const uint32_t initial_urma_head = jetty_state->head;
-    uint32_t mte_phase = (core_idx + rank_idx) % kNumAICores * layout::kFullPercent / kNumAICores;
+    const uint32_t initial_urma_head = urma_owner ? jetty_state->head : 0;
     uint32_t num_nop_wqes = 0;
     bool has_unsignaled = false;
-    assert(jetty_state->completed == jetty_state->completions);
     uint32_t send_trace = MAX_DYNAMIC_ITER;
     const auto retire_urma = [&]() __aicore__ {
+        if (not urma_owner)
+            return;
         uint32_t trace = MAX_DYNAMIC_ITER;
         if constexpr (kTimer)
             if (jetty_state->completed != jetty_state->completions)
@@ -2179,7 +2186,7 @@ __aicore__ inline void aiv1_epilogue_comm(__gm__ uint8_t* buffer, __gm__ rmsnorm
             const auto src = src_block + m_idx_in_block * kConfig.hidden;
             const uint32_t dst_rank_idx = combine_metadata >> 24;
 #if DEEP_GEMM_COMBINE_URMA
-            if (layout::combine_send_urma<DEEP_GEMM_REMOTE_MTE_PERCENT>(jetty.has_peer(dst_rank_idx), mte_phase)) {
+            if (urma_owner and jetty.has_peer(dst_rank_idx)) {
                 if (jetty.num_written_wqes == 0) {
                     if (jetty_state->head - jetty_state->start_head + batch_rows + 4 >= jetty_state->sq_depth or
                         jetty_state->completions - jetty_state->completed + 1 >= jetty_state->cq_depth) {
@@ -2442,7 +2449,7 @@ __aicore__ inline void aiv1_epilogue_comm(__gm__ uint8_t* buffer, __gm__ rmsnorm
 #if DEEP_GEMM_COMBINE_URMA
     submit_urma(true);
     wait<PIPE_MTE3, PIPE_S>(kCombineWqeDone);
-    const uint32_t num_urma_rows = jetty_state->committed_head - initial_urma_head - num_nop_wqes;
+    const uint32_t num_urma_rows = urma_owner ? jetty_state->committed_head - initial_urma_head - num_nop_wqes : 0;
     asc_store_dev(urma_rows + core_idx, num_urma_rows);
     // Drain issued shared Linear2 tasks before MTE3 drain so AIV0 leaves the quiet-phase gate immediately.
     while (epi.phase != sched::BlockPhase::kDone and
@@ -2457,7 +2464,7 @@ __aicore__ inline void aiv1_epilogue_comm(__gm__ uint8_t* buffer, __gm__ rmsnorm
     wait<PIPE_MTE3, PIPE_S>(kCommDone);
     timer.finish(AIV_COMBINE_MTE_DRAIN, drain_trace);
     uint32_t final_cq_trace = ~0u;
-    auto urma_drain = urma::DrainState::capture(jetty_state);
+    auto urma_drain = urma_owner ? urma::DrainState::capture(jetty_state) : urma::DrainState{};
     combine_reduce<kWorkspace, kLowLatency, kRMSNorm>(buffer, output, num_tokens, rank_idx, 2 * core_idx + 1, active_bank, prev_tokens, reduce, rms_weight, rms_eps, timer, [&]() __aicore__ {
         while (epi.phase != sched::BlockPhase::kDone and
                (epi.phase == sched::BlockPhase::kNone or asc_load_dev(num_issued_gemms_ptr) > epi.num_completed_gemms))
@@ -2536,7 +2543,7 @@ __global__ __mix__(1, 2) void mega_moe_impl(__gm__ rmsnorm_type* output, __gm__ 
                                             const layout::Weights weights, uint32_t num_tokens, float activation_clamp,
                                             layout::SymBuffer sym_buffer,
                                             __gm__ rmsnorm_type* rms_weight, float rms_eps, __gm__ int64_t* timer_data
-#if DEEP_GEMM_COMBINE_URMA || DEEP_GEMM_REMOTE_MTE_PERCENT
+#if DEEP_GEMM_COMBINE_URMA || DEEP_GEMM_REMOTE_MTE_CORES
                                             , __gm__ void* urma_channels, __gm__ int32_t* urma_rows
 #endif
                                             ) {
@@ -2666,7 +2673,7 @@ __global__ __mix__(1, 2) void mega_moe_impl(__gm__ rmsnorm_type* output, __gm__ 
             asc_sync_inter_wait(PIPE_V, kCombinePushRetiredID);
     } else {
         // AIV1: epilogue, communication, and early reduction
-#if !DEEP_GEMM_COMBINE_URMA && DEEP_GEMM_REMOTE_MTE_PERCENT
+#if !DEEP_GEMM_COMBINE_URMA && DEEP_GEMM_REMOTE_MTE_CORES
         asc_store_dev(urma_rows + core_idx, 0);
 #endif
         aiv1_epilogue_comm<kWorkspace, kLowLatency, kRMSNorm>(buffer, output, num_tokens, rank_idx, current_epoch, prev_tokens, reduce, activation_clamp, core_idx, sym_buffer, rms_weight, rms_eps, timer
