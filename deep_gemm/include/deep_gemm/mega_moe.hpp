@@ -2566,6 +2566,12 @@ __aicore__ inline void aiv1_epilogue_comm(__gm__ uint8_t* buffer, __gm__ rmsnorm
     });
     asc_sync_data_barrier(DSB_DDR);
 #else
+    const bool defer_push_wait = batch_mte and not kRMSNorm;
+    const auto wait_for_pushes = [&]() __aicore__ {
+        const auto trace = timer.begin(AIV_COMBINE_MTE_DRAIN);
+        wait<PIPE_MTE3, PIPE_S>(kCommDone);
+        timer.finish(AIV_COMBINE_MTE_DRAIN, trace);
+    };
     if constexpr (kSentinel) {
         // Drain issued shared Linear2 tasks before MTE3 drain so AIV0 leaves the quiet-phase gate immediately.
         while (epi.phase != sched::BlockPhase::kDone and
@@ -2573,11 +2579,16 @@ __aicore__ inline void aiv1_epilogue_comm(__gm__ uint8_t* buffer, __gm__ rmsnorm
             advance_epilogue(true);
         if (epi.phase == sched::BlockPhase::kNone)
             advance_epilogue(true);
-        // Drain this AIV1's own MTE3 stores (pulls, SwiGLU, combine pushes) before combine_reduce reuses UB.
-        const auto drain_trace = timer.begin(AIV_COMBINE_MTE_DRAIN);
+        if (defer_push_wait) {
+            // Return bank events 3/4 on MTE2 before MTE3 reuses event 3 for token metadata.
+            notify<PIPE_MTE2, PIPE_MTE3>(kPushBankFull);
+            wait<PIPE_MTE2, PIPE_MTE3>(kPushBankFull);
+        }
+        // The small MTE path orders UB reuse on MTE2 through kTokenMetaUBEmpty and
+        // kReduceEmpty. Its scalar lane can poll shared readiness while the writes retire.
         notify<PIPE_MTE3, PIPE_S>(kCommDone);
-        wait<PIPE_MTE3, PIPE_S>(kCommDone);
-        timer.finish(AIV_COMBINE_MTE_DRAIN, drain_trace);
+        if (not defer_push_wait)
+            wait_for_pushes();
     } else if constexpr (kLowLatency) {
         if constexpr (not kRMSNorm)
             notify<PIPE_MTE3, PIPE_MTE2, final_reduce_stages<kWorkspace, false, rmsnorm_type>()>(kReduceEmpty);
@@ -2608,8 +2619,11 @@ __aicore__ inline void aiv1_epilogue_comm(__gm__ uint8_t* buffer, __gm__ rmsnorm
         }
         return epi.phase == sched::BlockPhase::kDone;
     });
-    if constexpr (kSentinel)
+    if constexpr (kSentinel) {
+        if (defer_push_wait)
+            wait_for_pushes();
         asc_sync_data_barrier(DSB_DDR);
+    }
 #endif
 }
 
