@@ -1,9 +1,8 @@
 #pragma once
 
 namespace AscendTimer {
-// v9 adds independent AIV0 SwiGLU tags and an AIV1 shared-input expansion span.
-// v8: AIV1 completion spans with full M-block/tile identities. v4 used per-issue slots.
-constexpr int TIMER_PROTOCOL_VERSION = 9;
+// v10 observes native producer publications, consumer readiness and URMA checkpoints.
+constexpr int TIMER_PROTOCOL_VERSION = 11;
 enum FixedTiming {
     KERNEL_TIMING_IDX,
     AIV_METADATA,
@@ -33,6 +32,10 @@ enum DynamicTimingType {
     AIV_COMBINE_BLOCK,
     AIV_REDUCE_ISSUE,
     AIV1_SCHED_POLL,
+    AIV_COMBINE_URMA_SEND,
+    AIV_COMBINE_CQE_WAIT,
+    AIV_COMBINE_MTE_PREFIX,
+    AIV_COMBINE_MTE_DRAIN,
     DYNAMIC_TYPE_COUNT_ENUM
 };
 // Reuse an AIV0-only event slot on AIV1, keeping the v8 timestamp layout.
@@ -51,7 +54,9 @@ constexpr int TAG_FAMILY_COUNT = 3;
 constexpr int TAGS_PER_CORE = TAG_FAMILY_COUNT * MAX_TAGGED_ITER;
 constexpr int WORK_TAG_BASE = N_TIMING_COUNT_END + N_CORE_COUNT * TAGS_PER_CORE;
 constexpr int WORK_TAGS_PER_CORE = 4 * MAX_DYNAMIC_ITER;
-constexpr int AIV0_WORK_TAG_BASE = WORK_TAG_BASE + (N_CORE_COUNT / 3) * WORK_TAGS_PER_CORE;
+constexpr int OBS_TAG_BASE = WORK_TAG_BASE + (N_CORE_COUNT / 3) * WORK_TAGS_PER_CORE;
+// Two ready waits per AIC and one prefix publication per AIV1, indexed by core group.
+constexpr int AIV0_WORK_TAG_BASE = OBS_TAG_BASE + (N_CORE_COUNT / 3) * 3 * MAX_DYNAMIC_ITER;
 constexpr int TOTAL_BUFFER_SIZE = AIV0_WORK_TAG_BASE + (N_CORE_COUNT / 3) * 2 * MAX_DYNAMIC_ITER;
 constexpr int VERSION_OFFSET = COUNTERS_PER_CORE - 1;
 static_assert(VERSION_OFFSET >= (FIXED_TIMING_COUNT + DYNAMIC_TYPE_COUNT_ENUM * MAX_DYNAMIC_ITER) * 2);

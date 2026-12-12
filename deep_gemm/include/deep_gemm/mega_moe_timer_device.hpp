@@ -45,9 +45,16 @@ public:
             asc_store_dev(data_ + N_TIMING_COUNT_END + lane_ * TAGS_PER_CORE + family * MAX_TAGGED_ITER + index,
                           (static_cast<int64_t>(routed_tile) + 1) * 2);
     }
+    __aicore__ void observe_tag(DynamicTimingType type, uint32_t index, uint32_t block, bool shared = false) {
+        if (data_ == nullptr or lane_ >= N_CORE_COUNT or index >= MAX_DYNAMIC_ITER)
+            return;
+        const uint32_t family = type == AIC_GMM1_WAIT ? 0 : type == AIC_GMM2_WAIT ? 1 : 2;
+        asc_store_dev(data_ + OBS_TAG_BASE + ((lane_ / 3) * 3 + family) * MAX_DYNAMIC_ITER + index,
+                      ((static_cast<int64_t>(block) + 1) << 1) | static_cast<int64_t>(shared));
+    }
     // One record per nonempty visit. A mixed M-block may be visited twice.
     __aicore__ void complete(DynamicTimingType type, int64_t start, uint32_t block, uint32_t rows,
-                             uint32_t n = 0, uint32_t pass = 0, uint32_t pairs = 0, bool urma = false) {
+                             uint32_t n = 0, uint32_t pass = 0, uint32_t pairs = 0) {
         const int64_t end = static_cast<int64_t>(asc_get_system_cycle());
         if (data_ == nullptr or lane_ >= N_CORE_COUNT or (lane_ % 3 != 2 and !(lane_ % 3 == 1 and (type == AIV_SWIGLU_TILE or type == AIV_SHARED_SWIGLU_TILE))) or rows == 0)
             return;
@@ -62,7 +69,7 @@ public:
         const uint32_t family = type == AIV_DISPATCH_BLOCK ? 0 : type == AIV_SWIGLU_TILE ? 1 :
                                 type == AIV_SHARED_SWIGLU_TILE ? 2 : 3;
         const int64_t tag = block | (int64_t{n} << 24) | (int64_t{rows} << 40) |
-                            (int64_t{pass} << 50) | (int64_t{pairs} << 52) | (int64_t{urma} << 56);
+                            (int64_t{pass} << 50) | (int64_t{pairs} << 52);
         const uint32_t tag_base = lane_ % 3 == 1 ? AIV0_WORK_TAG_BASE + ((lane_ / 3) * 2 + family - 1) * MAX_DYNAMIC_ITER
                                                 : WORK_TAG_BASE + (lane_ / 3) * WORK_TAGS_PER_CORE + family * MAX_DYNAMIC_ITER;
         asc_store_dev(data_ + tag_base + index, tag);
@@ -87,6 +94,7 @@ public:
     __aicore__ uint32_t begin(DynamicTimingType) { return 0; }
     __aicore__ void finish(DynamicTimingType, uint32_t) {}
     __aicore__ void annotate(DynamicTimingType, uint32_t, uint32_t) {}
+    __aicore__ void observe_tag(DynamicTimingType, uint32_t, uint32_t, bool = false) {}
     __aicore__ void flush() {}
 };
 

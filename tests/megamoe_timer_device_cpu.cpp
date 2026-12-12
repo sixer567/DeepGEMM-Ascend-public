@@ -7,8 +7,8 @@
 using namespace deep_gemm::mega_moe;
 
 int main() {
-    // Allocate through the first physical core's AIV1 work tags.
-    std::vector<int64_t> data(WORK_TAG_BASE + WORK_TAGS_PER_CORE);
+    // Allocate through the first core group's observation tags.
+    std::vector<int64_t> data(OBS_TAG_BASE + 3 * MAX_DYNAMIC_ITER);
     PipelineTimer<false> disabled(data.data(), 0);
     disabled.start(KERNEL_TIMING_IDX);
     disabled.finish(AIC_GMM1_ISSUE, disabled.begin(AIC_GMM1_ISSUE));
@@ -30,6 +30,8 @@ int main() {
     }(timer);
     timer.annotate(AIC_GMM1_ISSUE, 0, 3);
     timer.annotate(AIC_GMM1_ISSUE, MAX_TAGGED_ITER, 4);
+    timer.observe_tag(AIC_GMM2_WAIT, 2, 7, true);
+    assert(data[OBS_TAG_BASE + MAX_DYNAMIC_ITER + 2] == 17);
     timer.end(KERNEL_TIMING_IDX);
     timer.flush();
     const auto gmm = 2 * (FIXED_TIMING_COUNT + AIC_GMM1_ISSUE * MAX_DYNAMIC_ITER);
@@ -43,15 +45,17 @@ int main() {
     sender.complete(AIV_DISPATCH_BLOCK, cycle, 3, 0);
     sender.complete(AIV_DISPATCH_BLOCK, cycle, 3, 8, 0, 1, 2);
     sender.complete(AIV_SWIGLU_TILE, cycle, 5, 256, 17);
-    sender.complete(AIV_COMBINE_BLOCK, cycle, 3, 4, 0, 1, 0, true);
-    sender.complete(AIV_COMBINE_BLOCK, cycle, 3, 4, 0, 2, 0, false);
+    sender.complete(AIV_COMBINE_BLOCK, cycle, 3, 4, 0, 1);
+    sender.complete(AIV_COMBINE_BLOCK, cycle, 3, 4, 0, 2);
+    sender.observe_tag(AIV_COMBINE_MTE_PREFIX, 1, 16);
+    assert(data[OBS_TAG_BASE + 2 * MAX_DYNAMIC_ITER + 1] == 34);
     sender.flush();
     const auto counts = N_TIMING_COUNTER + 2 * DYNAMIC_ITER_PER_CORE;
     assert(data[counts + AIV_DISPATCH_BLOCK] == 1 && data[counts + AIV_COMBINE_BLOCK] == 2);
     assert(data[WORK_TAG_BASE] == (3LL | (8LL << 40) | (1LL << 50) | (2LL << 52)));
     assert(data[WORK_TAG_BASE + MAX_DYNAMIC_ITER] == (5LL | (17LL << 24) | (256LL << 40)));
     const auto combine = WORK_TAG_BASE + 3 * MAX_DYNAMIC_ITER;
-    assert(data[combine] == (3LL | (4LL << 40) | (1LL << 50) | (1LL << 56)));
+    assert(data[combine] == (3LL | (4LL << 40) | (1LL << 50)));
     assert(data[combine + 1] == (3LL | (4LL << 40) | (2LL << 50)));
 
     PipelineTimer<true> second(data.data(), 0);
