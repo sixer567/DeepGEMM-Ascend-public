@@ -1615,6 +1615,20 @@ __aicore__ inline void aiv1_epilogue_comm(__gm__ uint8_t* buffer, __gm__ rmsnorm
         kLowLatency ? (num_push_stages_in_ub < kNumPushStages ? num_push_stages_in_ub : kNumPushStages) : kNumPushStagesWithEarlyReduce;
 #endif
 
+    // Dispatch and Combine assign the same pool row to the same AIV1. Use the
+    // space after the last send stage for complete blocks of return addresses.
+    static_assert(BLOCK_M % kNumAICores == 0);
+    constexpr uint32_t kRowsPerOwner = BLOCK_M / kNumAICores;
+    constexpr uintptr_t kDestBase = ub_push_token.offset(num_push_stages);
+#if DEEP_GEMM_COMBINE_URMA
+    constexpr uint32_t kCachedDestBlocks = 0;
+#else
+    constexpr uint32_t kCachedDestBlocks = kSentinel and kConfig.num_ranks == 64 and
+        kConfig.num_max_tokens_per_rank <= 128 ? (kPushUBEnd - kDestBase) / (kRowsPerOwner * sizeof(uint64_t)) : 0;
+#endif
+    constexpr ub_ptr<uint64_t> ub_return_dest(kCachedDestBlocks, kRowsPerOwner, kDestBase);
+    static_assert(ub_return_dest.offset(1) <= kPushUBEnd);
+
     static_assert(kLowLatency or (ub_reduce_inputs.offset(kNumReduceStages) <= UBSizeBytes and ub_reduce_inputs.shape_n > 0), "AIV1 UB overflow");
 
     const uint32_t num_shared_m_blocks = kHasSharedExperts ? ceil_div(num_tokens, BLOCK_M) : 0;
@@ -1936,7 +1950,12 @@ __aicore__ inline void aiv1_epilogue_comm(__gm__ uint8_t* buffer, __gm__ rmsnorm
                 const uint32_t topk_idx = static_cast<uint32_t>(metadata);
                 const uint64_t combine_m_idx = kConfig.get_combine_m_idx(topk_idx % kConfig.num_topk, topk_idx / kConfig.num_topk);
                 asc_store_dev(kWorkspace.routed.topk_weights.template get_ptr<uint32_t>(buffer, dst), static_cast<uint32_t>(metadata >> 32));
-                asc_store_dev(kWorkspace.routed.src_metadata.get_ptr(buffer, dst), static_cast<uint32_t>(combine_m_idx) | (src_rank_idx << 24));
+                if (pull.pool_block_idx < kCachedDestBlocks) {
+                    const auto return_dst = kWorkspace.combine_input.get_ptr(remote_base, active_bank_elems + combine_m_idx * kConfig.hidden);
+                    ub_return_dest.ptr()[dst / kNumAICores] = __builtin_bit_cast(uint64_t, return_dst);
+                } else {
+                    asc_store_dev(kWorkspace.routed.src_metadata.get_ptr(buffer, dst), static_cast<uint32_t>(combine_m_idx) | (src_rank_idx << 24));
+                }
             };
             store_route(pool_m_idx, token_metadata);
             if (rows == 2)
@@ -2175,7 +2194,8 @@ __aicore__ inline void aiv1_epilogue_comm(__gm__ uint8_t* buffer, __gm__ rmsnorm
             const uint32_t stage_idx = push.stage_idx;
             if (++ push.stage_idx == num_push_stages)
                 push.stage_idx = 0;
-            const uint32_t combine_metadata = asc_load_dev(src_metadata_base + m_idx_in_block);
+            const bool cached_dest = pool_block_idx < kCachedDestBlocks;
+            const uint32_t combine_metadata = cached_dest ? 0u : asc_load_dev(src_metadata_base + m_idx_in_block);
             const uint32_t combine_m_idx = combine_metadata & 0x00ffffffu;
             const auto src = src_block + m_idx_in_block * kConfig.hidden;
             const uint32_t dst_rank_idx = combine_metadata >> 24;
@@ -2207,9 +2227,12 @@ __aicore__ inline void aiv1_epilogue_comm(__gm__ uint8_t* buffer, __gm__ rmsnorm
                           kConfig.hidden * sizeof(bfloat16_t), asc_load_l2_cache_mode::NOTALLOC_DROP);
             asc_unlock(PIPE_MTE2, stage_idx);
 
-            const auto dst = layout::SymBuffer::map(
-                kWorkspace.combine_input.get_ptr(buffer, active_bank_elems + static_cast<uint64_t>(combine_m_idx) * kConfig.hidden),
-                dst_rank_idx, ub_offsets.ptr());
+            const uint32_t owner_row = pool_block_idx * kRowsPerOwner + m_idx_in_block / kNumAICores;
+            const auto dst = cached_dest
+                ? __builtin_bit_cast(__gm__ bfloat16_t*, ub_return_dest.ptr()[owner_row])
+                : layout::SymBuffer::map(
+                    kWorkspace.combine_input.get_ptr(buffer, active_bank_elems + static_cast<uint64_t>(combine_m_idx) * kConfig.hidden),
+                    dst_rank_idx, ub_offsets.ptr());
 
             // Push the BF16 row to its source rank through the mapped UBMEM address
             asc_lock(PIPE_MTE3, stage_idx);
