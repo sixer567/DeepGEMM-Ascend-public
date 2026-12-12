@@ -131,6 +131,7 @@ constexpr PipeEvent<PIPE_V, PIPE_S> kSentinelChecked{5};
 constexpr PipeEvent<PIPE_MTE3, PIPE_MTE2> kTokenMetaUBEmpty{3};
 constexpr PipeEvent<PIPE_MTE2, PIPE_S> kTokenMetaFull{1};
 constexpr PipeEvent<PIPE_MTE2, PIPE_S> kTailProbeFull{3};
+constexpr PipeEvent<PIPE_V, PIPE_S> kTailMaskReady{4};
 constexpr uint32_t kSentinelStatusBytes = 256;
 constexpr uint32_t kSentinelHeaderBytes = 2 * kSentinelStatusBytes;
 constexpr uint32_t kCombinePendingWindow = 16;
@@ -364,16 +365,20 @@ __aicore__ inline bool advance_combine_reduce(__gm__ uint8_t* buffer, __gm__ rms
             uint32_t ring_head = 0, ring_tail = 0, ring_count = 0;
             uint32_t in_ring_mask = 0;
 
-            // Batched 2D MTE2 tail-flag probe: pulls all 6 routes' 32B tail flags for every pending token in one MTE2 burst + single wait.
+            // MTE2 gathers one 32-byte tail block per route of each probed token.
             const auto probe_pending_tails = [&](uint32_t begin_idx) __aicore__ {
+                constexpr bool kSIMDProbe = DEEP_GEMM_REMOTE_MTE_CORES == kNumAICores and
+                    kConfig.num_max_tokens_per_rank <= kSmallCombineTokens and kConfig.num_topk > 1;
                 uint32_t probe_mask = 0;
+                uint32_t num_probes = 0;
                 for (uint32_t idx = begin_idx; idx < pending.count; ++ idx) {
                     const auto& item = pending.items[idx];
                     if (item.tok == ~0u or ((in_ring_mask >> idx) & 1u) != 0 or item.tail_pending == 0)
                         continue;
                     const auto tail_src = reinterpret_cast<__gm__ uint8_t*>(
                         combine_input + kConfig.get_combine_m_idx(0, item.tok) * kConfig.hidden + kConfig.hidden) - kDataBlockBytes;
-                    asc_copy_gm2ub_align(ub_tail_probe + idx * kTailProbeRowBytes, tail_src,
+                    const uint32_t probe_row = kSIMDProbe ? num_probes ++ : idx;
+                    asc_copy_gm2ub_align(ub_tail_probe + probe_row * kTailProbeRowBytes, tail_src,
                                          kConfig.num_topk, kDataBlockBytes, 0, 0, false,
                                          asc_load_l2_cache_mode::NOTALLOC_KEEP,
                                          kRouteStrideBytes, kDataBlockBytes);
@@ -381,6 +386,28 @@ __aicore__ inline bool advance_combine_reduce(__gm__ uint8_t* buffer, __gm__ rms
                 }
                 if (probe_mask == 0)
                     return;
+                if constexpr (kSIMDProbe) {
+                    constexpr uint32_t kMaxTokens = ceil_div(kConfig.num_max_tokens_per_rank, kNumAIVs);
+                    static_assert(kMaxTokens * kConfig.num_topk <= sizeof(vector_uint32_t) / sizeof(uint32_t));
+                    static_assert(kMaxTokens * kConfig.num_topk <= 64);
+                    // The ring stores its per-stage status at the start of this UB buffer.
+                    constexpr uint32_t kMaskOffset = kSentinelStatusBytes - kDataBlockBytes;
+                    static_assert(kMaskOffset % kDataBlockBytes == 0 and kPreloadStages * sizeof(uint16_t) <= kMaskOffset);
+                    const auto mask_buf = reinterpret_cast<__ubuf__ uint32_t*>(ub_sentinel_status) + kMaskOffset / sizeof(uint32_t);
+                    notify<PIPE_MTE2, PIPE_V>(kSentinelLoaded);
+                    wait<PIPE_MTE2, PIPE_V>(kSentinelLoaded);
+                    const uint32_t num_routes = (kMaxTokens == 1 ? 1u : num_probes) * kConfig.num_topk;
+                    vf_pending_tail_mask(reinterpret_cast<__ubuf__ uint32_t*>(ub_tail_probe), num_routes, mask_buf);
+                    notify<PIPE_V, PIPE_S>(kTailMaskReady);
+                    wait<PIPE_V, PIPE_S>(kTailMaskReady);
+                    uint64_t tails = *reinterpret_cast<__ubuf__ volatile uint64_t*>(mask_buf);
+                    for (uint32_t m = probe_mask; m != 0; m &= m - 1u) {
+                        const uint32_t idx = static_cast<uint32_t>(asc_ffz(~static_cast<uint64_t>(m)));
+                        pending.items[idx].tail_pending &= static_cast<uint32_t>(tails);
+                        tails >>= kConfig.num_topk;
+                    }
+                    return;
+                }
                 notify<PIPE_MTE2, PIPE_S>(kTailProbeFull);
                 wait<PIPE_MTE2, PIPE_S>(kTailProbeFull);
                 for (uint32_t m_idx = probe_mask; m_idx != 0; m_idx &= m_idx - 1u) {

@@ -328,6 +328,26 @@ __simd_vf__ inline void vf_fill_sentinel(__ubuf__ uint32_t* dst) {
         asc_storealign_postupdate(ptr, value, sizeof(vector_uint32_t) / sizeof(uint32_t), mask);
 }
 
+// One lane per 32-byte tail block. Pack one bit for each all-ones 64-bit tail.
+__simd_vf__ inline void vf_pending_tail_mask(__ubuf__ uint32_t* blocks, uint32_t num_routes,
+                                             __ubuf__ uint32_t* result) {
+    constexpr uint32_t kWordsPerBlock = kDataBlockBytes / sizeof(uint32_t);
+    const auto active = asc_update_mask_b32(num_routes);
+    vector_uint32_t offset, lo, hi;
+    asc_arange(reinterpret_cast<vector_int32_t&>(offset), 0);
+    asc_mul_scalar(offset, offset, kWordsPerBlock, active);
+    asc_add_scalar(offset, offset, kWordsPerBlock - 2, active);
+    asc_gather(lo, blocks, offset, active);
+    asc_add_scalar(offset, offset, 1u, active);
+    asc_gather(hi, blocks, offset, active);
+    asc_and(lo, lo, hi, active);
+    vector_bool pending;
+    asc_eq_scalar(pending, lo, layout::kCombineSentinelU32, active);
+    // B32 predicates use every fourth bit. Each pack halves the bit spacing.
+    asc_pack_to_low(pending, pending);
+    asc_storealign_pack(result, pending);
+}
+
 // Compute max_u16 across num_channels BF16 elements (0xFFFF iff any element is still a sentinel).
 __simd_vf__ inline void vf_check_sentinel(__ubuf__ bfloat16_t* row, uint32_t num_channels,
                                           __ubuf__ uint16_t* status, uint32_t status_idx) {
