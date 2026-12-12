@@ -111,6 +111,13 @@ constexpr uint32_t kNumCommRowsPerStep = 2;
 constexpr uint32_t kNumPushStages = 32, kNumPushStagesWithEarlyReduce = 3;
 constexpr PipeEvent<PIPE_MTE2, PIPE_MTE3> kPullFull{0};
 constexpr PipeEvent<PIPE_MTE3, PIPE_MTE2> kPullEmpty{0};
+// AIV1 的 pull 占用 0–2。两块发送 UB 在进入最终归约前归还 3、4 号事件。
+constexpr uint32_t kNumPushBanks = 2;
+constexpr uint32_t kMaxRowsPerPushBank = ceil_div(BLOCK_M, kNumAICores * kNumPushBanks);
+constexpr uint32_t kSmallCombineTokens = 2 * kNumAIVs;
+constexpr PipeEvent<PIPE_MTE2, PIPE_MTE3> kPushBankFull{kNumPullStages};
+constexpr PipeEvent<PIPE_MTE3, PIPE_MTE2> kPushBankEmpty{kNumPullStages};
+static_assert(kNumPullStages + kNumPushBanks <= kNumPipeEvents);
 // Peer-offset loads consumed by Scalar
 constexpr PipeEvent<PIPE_MTE2, PIPE_S> kPeerOffsetsFull{0};
 
@@ -742,7 +749,9 @@ __aicore__ __forceinline__ void combine_reduce(__gm__ uint8_t* buffer, __gm__ rm
             bool speculative = false;
             uint32_t streak = 0;
         } pending{};
-        pending.speculative = true;
+        // 小 BS 的 AIV0 比发送核更早进入归约。先探测各路尾部，避免为未到齐的 token
+        // 抢占整组 payload 的 MTE2 带宽。完整行的 sentinel 检查仍覆盖所有 MTE 扇区。
+        pending.speculative = not DEEP_GEMM_REMOTE_MTE_CORES or (aiv_idx & 1u) != 0 or num_tokens > kSmallCombineTokens;
         if constexpr (kPreloadStages > 0) {
             if (reduce.num_remaining_tokens > 0) {
                 const uint32_t batch = min(reduce.num_remaining_tokens, kCombinePendingWindow);
@@ -758,6 +767,10 @@ __aicore__ __forceinline__ void combine_reduce(__gm__ uint8_t* buffer, __gm__ rm
                 pending.meta_waiting = true;
             }
         }
+
+        // The reset reads its own UB seed, so MTE2 can preload the active bank alongside it.
+        if constexpr (not kRMSNorm)
+            notify<PIPE_MTE3, PIPE_MTE2, kPreloadStages ? kPreloadStages : kNumReduceStages>(kReduceEmpty);
 
         // The inactive bank belongs to the previous call. A smaller draft
         // must also rearm slots written by its target predecessor.
@@ -787,23 +800,17 @@ __aicore__ __forceinline__ void combine_reduce(__gm__ uint8_t* buffer, __gm__ rm
                 constexpr uint32_t kSentinelWriteBytes = (not kRMSNorm and kResetRowBytes % kL2SectorBytes == 0) ? kDataBlockBytes : static_cast<uint32_t>(sizeof(vector_uint32_t));
 #endif
                 constexpr uint32_t kChunksPerRow = kResetRowBytes / kSentinelChunkBytes;
-                constexpr uint32_t kMaxBurstRows = 65535u / kChunksPerRow;
-                for (uint32_t reset_slot = 0; reset_slot < kWorkspace.combine_geometry.topk; ++ reset_slot) {
-                    for (uint32_t tok = reset_tok_begin; tok < reset_tok_end; tok += kMaxBurstRows) {
-                        const uint32_t rows = min(reset_tok_end - tok, kMaxBurstRows);
-                        const uint64_t m_idx = static_cast<uint64_t>(reset_slot) * kWorkspace.combine_geometry.tokens + tok;
-                        const auto dst = reinterpret_cast<__gm__ uint8_t*>(inactive_combine_input + m_idx * kWorkspace.combine_geometry.hidden) +
-                                         (kSentinelChunkBytes - kSentinelWriteBytes);
-                        asc_copy_ub2gm_align(dst, ub_sentinel_block.ptr(),
-                                             static_cast<uint16_t>(rows * kChunksPerRow), kSentinelWriteBytes,
-                                             asc_store_l2_cache_mode::NOTALLOC_CLEAN, kSentinelChunkBytes, 0);
-                    }
-                }
+                constexpr uint64_t kSlotStrideBytes = static_cast<uint64_t>(kWorkspace.combine_geometry.tokens) * kResetRowBytes;
+                const auto dst = reinterpret_cast<__gm__ uint8_t*>(inactive_combine_input) +
+                                 static_cast<uint64_t>(reset_tok_begin) * kResetRowBytes + kSentinelChunkBytes - kSentinelWriteBytes;
+                asc_set_ub2gm_loop_size(reset_tok_end - reset_tok_begin, kWorkspace.combine_geometry.topk);
+                asc_set_ub2gm_loop1_stride(0, kResetRowBytes);
+                asc_set_ub2gm_loop2_stride(0, kSlotStrideBytes);
+                asc_copy_ub2gm_align(dst, ub_sentinel_block.ptr(), kChunksPerRow, kSentinelWriteBytes,
+                                     asc_store_l2_cache_mode::NOTALLOC_CLEAN, kSentinelChunkBytes, 0);
+                asc_set_ub2gm_loop_size(1, 1);
             }
         }
-        if constexpr (not kRMSNorm)
-            notify<PIPE_MTE3, PIPE_MTE2, kPreloadStages ? kPreloadStages : kNumReduceStages>(kReduceEmpty);
-
         const uint32_t num_shared_ready_cores = min(ceil_div(num_tokens, BLOCK_M) * kConfig.get_num_linear2_n_blocks(), kNumAICores);
         uint32_t idle_backoff = 32u;
         // 这段包含轮询、预取和归约发射，不是纯等待。
@@ -1557,6 +1564,7 @@ __aicore__ inline void aic_gemm_pipeline(__gm__ uint8_t* buffer, uint32_t num_to
 #if DEEP_GEMM_COMBINE_URMA
 constexpr PipeEvent<PIPE_MTE3, PIPE_S> kCombineWqeDone{7};
 constexpr uint32_t kCombineWqeRows = 64;
+constexpr uint32_t kSmallMixedWqeBatch = 8;
 #endif
 
 // AIV1: epilogue, dispatch, and combine
@@ -1614,6 +1622,10 @@ __aicore__ inline void aiv1_epilogue_comm(__gm__ uint8_t* buffer, __gm__ rmsnorm
     if constexpr (not kLowLatency and kRMSNorm)
         static_assert(ub_reduce_inputs.addr + kConfig.hidden * (2 * sizeof(rmsnorm_type)) + sizeof(vector_float) <= UBSizeBytes);
     constexpr uint32_t num_push_stages_in_ub = (kPushUBEnd - ub_push_token.addr) / ub_push_token.size_per_stage();
+    // 专用 MTE 核可以使用整个 push 区。每块最多四个整行，另一块供 MTE3 并行写出。
+    constexpr uint32_t kRowsThatFit = num_push_stages_in_ub / kNumPushBanks;
+    constexpr uint32_t kPushRowsPerBank = kRowsThatFit < kMaxRowsPerPushBank ? kRowsThatFit : kMaxRowsPerPushBank;
+    static_assert(not DEEP_GEMM_REMOTE_MTE_CORES or kPushRowsPerBank > 0);
     constexpr uint32_t num_push_stages =
 #if DEEP_GEMM_COMBINE_URMA
         3;
@@ -1662,7 +1674,8 @@ __aicore__ inline void aiv1_epilogue_comm(__gm__ uint8_t* buffer, __gm__ rmsnorm
         jetty.init(urma_channels, core_idx, jetty_cache_gm);
         assert(jetty_state->completed == jetty_state->completions);
     }
-    const uint32_t batch_rows = num_tokens > 256 ? 32u : kCombineWqeRows;
+    const uint32_t batch_rows = DEEP_GEMM_REMOTE_MTE_CORES && num_tokens <= kSmallCombineTokens ? kSmallMixedWqeBatch :
+                                (num_tokens > 256 ? 32u : kCombineWqeRows);
     const uint32_t overlap_rows = num_tokens <= 128 ? 1u : (num_tokens <= 256 ? 4u : 16u);
     const uint32_t initial_urma_head = urma_owner ? jetty_state->head : 0;
     uint32_t num_nop_wqes = 0;
@@ -1710,7 +1723,13 @@ __aicore__ inline void aiv1_epilogue_comm(__gm__ uint8_t* buffer, __gm__ rmsnorm
         jetty.commit();
         timer.finish(AIV_COMBINE_URMA_SEND, send_trace);
     };
+#else
+    constexpr bool urma_owner = false;
 #endif
+    const bool small_mte = kLowLatency and DEEP_GEMM_REMOTE_MTE_CORES and num_tokens <= kSmallCombineTokens;
+    const bool batch_mte = small_mte and not urma_owner;
+    if (batch_mte)
+        notify<PIPE_MTE3, PIPE_MTE2, kNumPushBanks>(kPushBankEmpty);
 
     uint32_t num_routed_m_blocks = 0;  // Routed pool only; shared blocks are separate
     uint32_t phase0_blocks = 0;
@@ -2178,8 +2197,39 @@ __aicore__ inline void aiv1_epilogue_comm(__gm__ uint8_t* buffer, __gm__ rmsnorm
         const auto src_metadata_base = kWorkspace.routed.src_metadata.get_ptr(buffer, static_cast<uint64_t>(pool_block_idx) * BLOCK_M);
         const auto src_block = routed_output + kConfig.get_ring_m_idx(pool_block_idx) * kConfig.hidden;
 
-        for (uint32_t step_idx = 0; step_idx < (kLowLatency ? 1u : kNumCommRowsPerStep) and push.m_idx_in_block < push.valid_m; ++ step_idx) {
+        const uint32_t push_steps = kLowLatency and not small_mte ? 1u : kNumCommRowsPerStep;
+        for (uint32_t step_idx = 0; step_idx < push_steps and push.m_idx_in_block < push.valid_m; ++ step_idx) {
             const uint32_t m_idx_in_block = push.m_idx_in_block;
+            if (batch_mte) {
+                const uint32_t rows = min(kPushRowsPerBank, ceil_div(push.valid_m - m_idx_in_block, kNumAICores));
+                const uint32_t bank = push.stage_idx;
+                const auto ub_rows = ub_push_token[bank * kPushRowsPerBank].ptr();
+                constexpr uint32_t kRowBytes = kConfig.hidden * sizeof(bfloat16_t);
+                if constexpr (kTimer) {
+                    if (combine_rows == 0)
+                        combine_start = asc_get_system_cycle();
+                    combine_rows += rows;
+                }
+                // 同一发送核的源行间隔固定，MTE2 一次读入。目的 rank 和行号仍逐行取自路由。
+                wait<PIPE_MTE3, PIPE_MTE2>(kPushBankEmpty, bank);
+                copy_gm_to_ub(ub_rows, src_block + m_idx_in_block * kConfig.hidden,
+                              rows, kConfig.hidden, uint64_t{kNumAICores} * kRowBytes, asc_load_l2_cache_mode::NOTALLOC_DROP);
+                notify<PIPE_MTE2, PIPE_MTE3>(kPushBankFull, bank);
+                wait<PIPE_MTE2, PIPE_MTE3>(kPushBankFull, bank);
+                for (uint32_t i = 0; i < rows; ++i) {
+                    const uint32_t metadata = asc_load_dev(src_metadata_base + m_idx_in_block + i * kNumAICores);
+                    const uint64_t dst_row = metadata & 0x00ffffffu;
+                    const auto dst = layout::SymBuffer::map(
+                        kWorkspace.combine_input.get_ptr(buffer, active_bank_elems + dst_row * kConfig.hidden),
+                        metadata >> 24, ub_offsets.ptr());
+                    copy_ub_to_gm(dst, ub_rows + i * kConfig.hidden, 1, kConfig.hidden, kRowBytes,
+                                  asc_store_l2_cache_mode::NOTALLOC_CLEAN);
+                }
+                notify<PIPE_MTE3, PIPE_MTE2>(kPushBankEmpty, bank);
+                push.stage_idx = (bank + 1u) % kNumPushBanks;
+                push.m_idx_in_block += rows * kNumAICores;
+                break;
+            }
             push.m_idx_in_block += kNumAICores;
             const uint32_t combine_metadata = asc_load_dev(src_metadata_base + m_idx_in_block);
             const uint32_t combine_m_idx = combine_metadata & 0x00ffffffu;
@@ -2205,6 +2255,9 @@ __aicore__ inline void aiv1_epilogue_comm(__gm__ uint8_t* buffer, __gm__ rmsnorm
                     submit_urma(false);
                 continue;
             }
+            // 混合路径的 URMA 核也有本地 MTE 行，先敲已就绪批次的门铃。
+            if (small_mte and jetty.num_written_wqes >= kNumCommRowsPerStep)
+                submit_urma();
 #endif
 
             if constexpr (kTimer)
@@ -2446,6 +2499,8 @@ __aicore__ inline void aiv1_epilogue_comm(__gm__ uint8_t* buffer, __gm__ rmsnorm
         }
         return false;
     }, [&]() __aicore__ { comm::print_local_timeout(rank_idx); });
+    if (batch_mte)
+        wait<PIPE_MTE3, PIPE_MTE2, kNumPushBanks>(kPushBankEmpty);
 #if DEEP_GEMM_COMBINE_URMA
     submit_urma(true);
     wait<PIPE_MTE3, PIPE_S>(kCombineWqeDone);
