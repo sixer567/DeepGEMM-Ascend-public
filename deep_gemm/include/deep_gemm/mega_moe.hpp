@@ -225,6 +225,12 @@ __aicore__ constexpr uint32_t final_reduce_stages() {
     }
 }
 
+template <const auto& kWorkspace>
+__aicore__ constexpr bool prefetch_while_waiting_for_shared() {
+    return DEEP_GEMM_REMOTE_MTE_CORES == kNumAICores and kWorkspace.config.num_shared_experts > 0 and
+           kWorkspace.config.num_max_tokens_per_rank <= kSmallCombineTokens;
+}
+
 // True once all output chunks are issued; in kSentinel mode polls 0xFFFF sentinels in the active bank
 template <const auto& kWorkspace, bool kLowLatency, bool kRMSNorm, bool kFinalCombine = false, uint32_t kPreloadStages = 0,
           typename rmsnorm_type = bfloat16_t, typename slot_t = void, bool kTimer = false>
@@ -319,14 +325,15 @@ __aicore__ inline bool advance_combine_reduce(__gm__ uint8_t* buffer, __gm__ rms
             constexpr uint64_t kRowBytes = kConfig.hidden * sizeof(bfloat16_t);
             constexpr uint64_t kRouteStrideBytes = static_cast<uint64_t>(kConfig.num_max_tokens_per_rank) * kRowBytes;
 
-            if constexpr (kHasSharedExperts) {
-                if (state.num_remaining_tokens > 0 and not state.shared_output_ready)
-                    return false;
-            }
             if (state.num_remaining_tokens == 0)
                 return true;
 
             auto& pending = *slots;
+            constexpr bool kPrefetch = prefetch_while_waiting_for_shared<kWorkspace>();
+            if constexpr (kHasSharedExperts) {
+                if (not state.shared_output_ready and (not kPrefetch or pending.prefetched_first))
+                    return false;
+            }
             constexpr uint32_t kPendingCapacity = combine_pending_capacity<kWorkspace>();
             constexpr uint32_t kMetaRowBytes = combine_meta_row_bytes<kWorkspace>();
             constexpr uint32_t kMetaRowU32s = kMetaRowBytes / sizeof(uint32_t);
@@ -359,7 +366,8 @@ __aicore__ inline bool advance_combine_reduce(__gm__ uint8_t* buffer, __gm__ rms
                 }
                 const uint32_t routed_valid = valid & kRoutedMask;
                 // Streaming-First skips tail probes when tokens are arriving/ready; any miss auto-downgrades to batched 2D MTE2 flag probe.
-                pending.items[pending.count ++] = {state.token_idx, valid, pending.speculative ? 0u : routed_valid};
+                const bool speculate = pending.speculative and (not kPrefetch or state.shared_output_ready);
+                pending.items[pending.count ++] = {state.token_idx, valid, speculate ? 0u : routed_valid};
                 state.token_idx += kNumAIVs;
             };
             // Refill only up to kPreloadStages upfront so MTE2 starts immediately; grow out-of-order window lazily on stalls.
@@ -436,10 +444,29 @@ __aicore__ inline bool advance_combine_reduce(__gm__ uint8_t* buffer, __gm__ rms
             };
             probe_pending_tails(0);
 
+            const auto load_all_routes = [&](uint32_t stage, uint32_t tok) __aicore__ {
+                copy_gm_to_ub(ub_reduce_inputs[stage].ptr(), combine_input + kConfig.get_combine_m_idx(0, tok) * kConfig.hidden,
+                              kConfig.num_topk, kConfig.hidden, kRouteStrideBytes, asc_load_l2_cache_mode::NOTALLOC_KEEP);
+            };
+            if constexpr (kPrefetch) {
+                if (not state.shared_output_ready) {
+                    const auto& first = pending.items[0];
+                    if (first.tail_pending == 0 and (first.valid & kRoutedMask) == kRoutedMask) {
+                        wait<PIPE_MTE3, PIPE_MTE2>(kReduceEmpty, state.stage_idx);
+                        load_all_routes(state.stage_idx, first.tok);
+                        pending.prefetched_first = true;
+                    }
+                    return false;
+                }
+            }
             const auto launch_item = [&](uint32_t idx) __aicore__ -> bool {
                 auto& item = pending.items[idx];
                 if (item.tok == ~0u or ((in_ring_mask >> idx) & 1u) != 0 or item.tail_pending != 0)
                     return false;
+                if constexpr (kPrefetch) {
+                    if (pending.prefetched_first and idx != 0)
+                        return false;
+                }
 
                 const uint32_t s = state.stage_idx;
                 state.stage_idx = (s + 1 == kPreloadStages) ? 0u : s + 1u;
@@ -449,13 +476,18 @@ __aicore__ inline bool advance_combine_reduce(__gm__ uint8_t* buffer, __gm__ rms
                 ++ ring_count;
                 in_ring_mask |= 1u << idx;
 
-                wait<PIPE_MTE3, PIPE_MTE2>(kReduceEmpty, s);
+                // The first routed read may already hold this stage's MTE3 -> MTE2 credit.
+                const bool reuse = kPrefetch and pending.prefetched_first;
+                if (not reuse)
+                    wait<PIPE_MTE3, PIPE_MTE2>(kReduceEmpty, s);
                 const auto ub_inputs = ub_reduce_inputs[s].ptr();
                 const uint32_t routed_valid = item.valid & kRoutedMask;
                 const uint32_t num_routed = static_cast<uint32_t>(asc_popc(routed_valid));
                 if (routed_valid == kRoutedMask) {
-                    copy_gm_to_ub(ub_inputs, combine_input + kConfig.get_combine_m_idx(0, item.tok) * kConfig.hidden,
-                                  kConfig.num_topk, kConfig.hidden, kRouteStrideBytes, asc_load_l2_cache_mode::NOTALLOC_KEEP);
+                    if (not reuse)
+                        load_all_routes(s, item.tok);
+                    if constexpr (kPrefetch)
+                        pending.prefetched_first = false;
                 } else {
                     uint32_t dst_row = 0;
                     for (uint32_t m = routed_valid; m != 0; m &= m - 1u) {
@@ -786,6 +818,7 @@ __aicore__ __forceinline__ void combine_reduce(__gm__ uint8_t* buffer, __gm__ rm
             uint32_t count = 0, cursor = 0;
             uint32_t meta_loaded = 0, meta_pos = 0;
             bool meta_waiting = false;
+            bool prefetched_first = false;
             bool speculative = false;
             uint32_t streak = 0;
         } pending{};
@@ -864,7 +897,7 @@ __aicore__ __forceinline__ void combine_reduce(__gm__ uint8_t* buffer, __gm__ rm
                 idle_backoff = min(idle_backoff * 2u, 256u);
                 return false;
             }
-            if constexpr (kConfig.num_shared_experts > 0) {
+            if constexpr (kConfig.num_shared_experts > 0 and not (kPreloadStages and prefetch_while_waiting_for_shared<kWorkspace>())) {
                 if (not reduce.shared_output_ready) {
                     reduce.shared_output_ready = comm::is_block_ready<kWorkspace>(buffer, layout::kLinear2Ready, 0, num_shared_ready_cores);
                     if (not reduce.shared_output_ready) {
