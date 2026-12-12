@@ -2454,6 +2454,7 @@ __aicore__ inline void aiv1_epilogue_comm(__gm__ uint8_t* buffer, __gm__ rmsnorm
         const uint32_t prev_pull_blk = pull.pool_block_idx, prev_pull_m = pull.m_idx_in_block;
         const uint32_t prev_epi_done = epi.num_completed_gemms, prev_epi_m = epi.m_idx_in_block;
         const uint32_t prev_push_blk = push.pool_block_idx, prev_push_m = push.m_idx_in_block;
+        [[maybe_unused]] const uint32_t prev_push_stage = push.stage_idx;
         if (not kLowLatency and metadata_ready)
             advance_combine_completion();
 
@@ -2497,6 +2498,12 @@ __aicore__ inline void aiv1_epilogue_comm(__gm__ uint8_t* buffer, __gm__ rmsnorm
         if (metadata_ready and push.pool_block_idx < push_limit and
             (not lag_enabled or lag_phase != layout::PodLagPhase::kD1 or pull.pool_block_idx < lag_split))
             advance_combine_push();
+        if constexpr (kSentinel and kHasSharedExperts and DEEP_GEMM_REMOTE_MTE_CORES and not DEEP_GEMM_COMBINE_URMA) {
+            // The bank switches after its MTE3 writes are queued. Return an issued shared
+            // GMM2 credit during those writes so receivers can start reducing sooner.
+            if (batch_mte and push.stage_idx != prev_push_stage and epi.phase == sched::BlockPhase::kSharedLinear2)
+                advance_epilogue(true);
+        }
         // Return epilogue credits and submit sends before spending the remaining turn on reduction
         if (not kLowLatency and pull_finished and epi.m_idx_in_block == 0)
             advance_combine_reduce<kWorkspace, false, kRMSNorm>(buffer, output, num_tokens, active_bank, reduce, ub_reduce_inputs, rms_eps, timer, rms_weight, 2);
