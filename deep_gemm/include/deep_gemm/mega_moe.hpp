@@ -346,8 +346,11 @@ __aicore__ inline bool advance_combine_reduce(__gm__ uint8_t* buffer, __gm__ rms
             // Continuous 3-stage ring pipeline (MTE2 || V || MTE3) with per-stage V->S checks and zero batch-drain bubbles.
 #if DEEP_GEMM_COMBINE_URMA
             constexpr bool kCheck512BOnly = (kRowBytes % 512 == 0);
+            constexpr uint32_t kFullRoutes = 0;
 #else
             constexpr bool kCheck512BOnly = false;
+            constexpr uint32_t kFullRoutes = kConfig.num_ranks == 64 and kConfig.num_max_tokens_per_rank <= 128 and
+                kConfig.num_topk <= 8 ? kConfig.num_topk : 0;
 #endif
             uint32_t ring_item[kPreloadStages];
             uint32_t ring_stage[kPreloadStages];
@@ -431,7 +434,7 @@ __aicore__ inline bool advance_combine_reduce(__gm__ uint8_t* buffer, __gm__ rms
                     TimerScope<kTimer> trace(timer, AIV_REDUCE_ISSUE);
                     notify<PIPE_MTE2, PIPE_V>(kReduceFull, s);
                     wait<PIPE_MTE2, PIPE_V>(kReduceFull, s);
-                    vf_combine_reduce_sentinel<kHasSharedExperts, kCheck512BOnly>(
+                    vf_combine_reduce_sentinel<kHasSharedExperts, kCheck512BOnly, rmsnorm_type, kFullRoutes>(
                         ub_inputs, ub_output, num_routed, kConfig.hidden, ub_sentinel_status, s);
                     notify<PIPE_V, PIPE_MTE3>(kReduceOutputFull, s);
                     notify<PIPE_V, PIPE_S>(kSentinelChecked, s);
