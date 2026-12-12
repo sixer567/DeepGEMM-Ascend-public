@@ -1626,6 +1626,7 @@ __aicore__ inline void aiv1_epilogue_comm(__gm__ uint8_t* buffer, __gm__ rmsnorm
     constexpr uint32_t kRowsThatFit = num_push_stages_in_ub / kNumPushBanks;
     constexpr uint32_t kPushRowsPerBank = kRowsThatFit < kMaxRowsPerPushBank ? kRowsThatFit : kMaxRowsPerPushBank;
     static_assert(not DEEP_GEMM_REMOTE_MTE_CORES or kPushRowsPerBank > 0);
+    constexpr uintptr_t kMteBankEnd = ub_push_token.offset(kNumPushBanks * kPushRowsPerBank);
     constexpr uint32_t num_push_stages =
 #if DEEP_GEMM_COMBINE_URMA
         3;
@@ -1661,8 +1662,10 @@ __aicore__ inline void aiv1_epilogue_comm(__gm__ uint8_t* buffer, __gm__ rmsnorm
     using JettyState = urma::State<kConfig.num_ranks>;
     constexpr uint32_t jetty_state_addr = aligned(ub_push_token.offset(num_push_stages), uint32_t{32});
     constexpr uint32_t wqe_addr = aligned(jetty_state_addr + static_cast<uint32_t>(sizeof(JettyState)), uint32_t{64});
+    constexpr uintptr_t kWqeEnd = wqe_addr + (kCombineWqeRows + 1) * urma::kNumWQEBBBytes;
+    constexpr uintptr_t kRouteBase = kMteBankEnd > kWqeEnd ? kMteBankEnd : kWqeEnd;
     static_assert(aligned(static_cast<uint32_t>(sizeof(JettyState)), kDataBlockBytes) <= layout::kJettyCacheBytesPerCore);
-    static_assert(wqe_addr + (kCombineWqeRows + 1) * urma::kNumWQEBBBytes <= UBSizeBytes);
+    static_assert(kWqeEnd <= UBSizeBytes);
     auto jetty_state = reinterpret_cast<__ubuf__ JettyState*>(static_cast<uint64_t>(jetty_state_addr));
     // Interleave the locality domains and rotate by rank so short expert blocks share both links.
     const uint32_t local_owner = (core_idx + rank_idx) % kNumAICoresPerDomain;
@@ -1725,7 +1728,14 @@ __aicore__ inline void aiv1_epilogue_comm(__gm__ uint8_t* buffer, __gm__ rmsnorm
     };
 #else
     constexpr bool urma_owner = false;
+    constexpr uintptr_t kRouteBase = kMteBankEnd;
 #endif
+    // Dispatch 和 Combine 按同一核号负责块内行。按完整 pool 行号索引，
+    // 避免 GEMM ring 回绕时覆盖仍待发送的路由。最终归约在发送结束后复用这块 UB。
+    static_assert(BLOCK_M % kNumAICores == 0);
+    constexpr ub_ptr<uint32_t> ub_return_routes(kConfig.get_num_max_m_blocks(), BLOCK_M / kNumAICores, kRouteBase);
+    constexpr bool kKeepReturnRoutes = kLowLatency and DEEP_GEMM_REMOTE_MTE_CORES and
+        kConfig.num_max_tokens_per_rank <= kSmallCombineTokens and ub_return_routes.offset(1) <= kPushUBEnd;
     const bool small_mte = kLowLatency and DEEP_GEMM_REMOTE_MTE_CORES and num_tokens <= kSmallCombineTokens;
     const bool batch_mte = small_mte and not urma_owner;
     if (batch_mte)
@@ -1977,7 +1987,11 @@ __aicore__ inline void aiv1_epilogue_comm(__gm__ uint8_t* buffer, __gm__ rmsnorm
                 const uint32_t topk_idx = static_cast<uint32_t>(metadata);
                 const uint64_t combine_m_idx = kConfig.get_combine_m_idx(topk_idx % kConfig.num_topk, topk_idx / kConfig.num_topk);
                 asc_store_dev(kWorkspace.routed.topk_weights.template get_ptr<uint32_t>(buffer, dst), static_cast<uint32_t>(metadata >> 32));
-                asc_store_dev(kWorkspace.routed.src_metadata.get_ptr(buffer, dst), static_cast<uint32_t>(combine_m_idx) | (src_rank_idx << 24));
+                const uint32_t return_route = static_cast<uint32_t>(combine_m_idx) | (src_rank_idx << 24);
+                if constexpr (kKeepReturnRoutes)
+                    ub_return_routes.ptr()[dst / kNumAICores] = return_route;
+                else
+                    asc_store_dev(kWorkspace.routed.src_metadata.get_ptr(buffer, dst), return_route);
             };
             store_route(pool_m_idx, token_metadata);
             if (rows == 2)
@@ -2194,7 +2208,13 @@ __aicore__ inline void aiv1_epilogue_comm(__gm__ uint8_t* buffer, __gm__ rmsnorm
                 push.m_idx_in_block = sched::get_owner_first_row(rows.begin, core_idx);
             }
         }
-        const auto src_metadata_base = kWorkspace.routed.src_metadata.get_ptr(buffer, static_cast<uint64_t>(pool_block_idx) * BLOCK_M);
+        const auto load_return_route = [&](uint32_t row) __aicore__ {
+            const uint64_t pool_row = static_cast<uint64_t>(pool_block_idx) * BLOCK_M + row;
+            if constexpr (kKeepReturnRoutes)
+                return ub_return_routes.ptr()[pool_row / kNumAICores];
+            else
+                return asc_load_dev(kWorkspace.routed.src_metadata.get_ptr(buffer, pool_row));
+        };
         const auto src_block = routed_output + kConfig.get_ring_m_idx(pool_block_idx) * kConfig.hidden;
 
         const uint32_t push_steps = kLowLatency and not small_mte ? 1u : kNumCommRowsPerStep;
@@ -2217,7 +2237,7 @@ __aicore__ inline void aiv1_epilogue_comm(__gm__ uint8_t* buffer, __gm__ rmsnorm
                 notify<PIPE_MTE2, PIPE_MTE3>(kPushBankFull, bank);
                 wait<PIPE_MTE2, PIPE_MTE3>(kPushBankFull, bank);
                 for (uint32_t i = 0; i < rows; ++i) {
-                    const uint32_t metadata = asc_load_dev(src_metadata_base + m_idx_in_block + i * kNumAICores);
+                    const uint32_t metadata = load_return_route(m_idx_in_block + i * kNumAICores);
                     const uint64_t dst_row = metadata & 0x00ffffffu;
                     const auto dst = layout::SymBuffer::map(
                         kWorkspace.combine_input.get_ptr(buffer, active_bank_elems + dst_row * kConfig.hidden),
@@ -2231,7 +2251,7 @@ __aicore__ inline void aiv1_epilogue_comm(__gm__ uint8_t* buffer, __gm__ rmsnorm
                 break;
             }
             push.m_idx_in_block += kNumAICores;
-            const uint32_t combine_metadata = asc_load_dev(src_metadata_base + m_idx_in_block);
+            const uint32_t combine_metadata = load_return_route(m_idx_in_block);
             const uint32_t combine_m_idx = combine_metadata & 0x00ffffffu;
             const auto src = src_block + m_idx_in_block * kConfig.hidden;
             const uint32_t dst_rank_idx = combine_metadata >> 24;
