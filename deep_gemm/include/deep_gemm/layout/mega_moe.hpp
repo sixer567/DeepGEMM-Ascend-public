@@ -99,6 +99,7 @@ struct Config {
     uint32_t intermediate_hidden;
     PodUnionSync pod_union_sync = PodUnionSync::kOff;
     bool native_a4 = false;
+    uint32_t linear2_progress_shards = kNumProgressShards;
 
     const bool pod_union_phases = pod_union_sync == PodUnionSync::kV2 or pod_union_sync == PodUnionSync::kV3;
     const bool pod_union_fixed_m = pod_union_sync == PodUnionSync::kV4 or pod_union_sync == PodUnionSync::kV5;
@@ -154,6 +155,10 @@ struct Config {
     }
 
     // Coordinates within the registered GM layout
+    constexpr __aicore__ uint32_t get_num_progress_shards(ProgressStage stage) const {
+        return stage == kLinear2Ready ? linear2_progress_shards : kNumProgressShards;
+    }
+
     constexpr __aicore__ __attribute__((always_inline)) uint32_t get_progress_idx(ProgressStage stage, uint32_t progress_slot_idx, uint32_t shard_idx, uint32_t num_max_progress_blocks) const {
         return (stage * num_max_progress_blocks + progress_slot_idx) * kNumProgressShards + shard_idx;
     }
