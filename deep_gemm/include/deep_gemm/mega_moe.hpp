@@ -198,6 +198,15 @@ __aicore__ constexpr uint32_t combine_sentinel_base_addr() {
            kCombinePendingWindow * (combine_meta_row_bytes<kWorkspace>() + combine_tail_probe_row_bytes<kWorkspace>());
 }
 
+template <const auto& kWorkspace>
+__aicore__ constexpr uint32_t combine_pending_capacity() {
+    constexpr uint32_t kTokens = kWorkspace.config.num_max_tokens_per_rank;
+    // Each AIV owns token aiv_idx, aiv_idx + kNumAIVs, ...
+    if constexpr (DEEP_GEMM_REMOTE_MTE_CORES == kNumAICores and kTokens > 0 and kTokens <= kSmallCombineTokens)
+        return ceil_div(kTokens, kNumAIVs);
+    return kCombinePendingWindow;
+}
+
 template <const auto& kWorkspace, bool kSentinel, typename rmsnorm_type>
 __aicore__ constexpr uint32_t final_reduce_stages() {
     if constexpr (kSentinel) {
@@ -205,7 +214,9 @@ __aicore__ constexpr uint32_t final_reduce_stages() {
         constexpr uint32_t kEnd = UBSizeBytes;
         constexpr uint32_t kStageBytes = make_reduce_buffer<kWorkspace, false, rmsnorm_type, true>(kBase, kEnd).size_per_stage();
         constexpr uint32_t kFit = (kStageBytes and kBase < kEnd) ? (kEnd - kBase) / kStageBytes : 0;
-        return kFit < kMaxReduceStages ? kFit : kMaxReduceStages;
+        constexpr uint32_t kSlots = combine_pending_capacity<kWorkspace>();
+        constexpr uint32_t kStages = kSlots < kMaxReduceStages ? kSlots : kMaxReduceStages;
+        return kFit < kStages ? kFit : kStages;
     } else {
         constexpr uint32_t kEnd = UBSizeBytes - kDataBlockBytes;
         constexpr uint32_t kStageBytes = make_reduce_buffer<kWorkspace, false, rmsnorm_type, true>(0, kEnd).size_per_stage();
@@ -316,6 +327,7 @@ __aicore__ inline bool advance_combine_reduce(__gm__ uint8_t* buffer, __gm__ rms
                 return true;
 
             auto& pending = *slots;
+            constexpr uint32_t kPendingCapacity = combine_pending_capacity<kWorkspace>();
             constexpr uint32_t kMetaRowBytes = combine_meta_row_bytes<kWorkspace>();
             constexpr uint32_t kMetaRowU32s = kMetaRowBytes / sizeof(uint32_t);
             constexpr uint32_t kTailProbeRowBytes = combine_tail_probe_row_bytes<kWorkspace>();
@@ -326,7 +338,7 @@ __aicore__ inline bool advance_combine_reduce(__gm__ uint8_t* buffer, __gm__ rms
                 }
                 if (pending.meta_pos == pending.meta_loaded) {
                     const uint32_t rem_to_load = ceil_div(num_tokens - state.token_idx, kNumAIVs);
-                    const uint32_t batch = min(rem_to_load, kCombinePendingWindow);
+                    const uint32_t batch = min(rem_to_load, kPendingCapacity);
                     asc_copy_gm2ub_align(ub_token_meta,
                                          kWorkspace.token_dst_metadata.get_ptr(buffer, state.token_idx * kConfig.num_topk),
                                          batch, kConfig.num_topk * sizeof(uint32_t), 0, 0, false,
@@ -490,7 +502,7 @@ __aicore__ inline bool advance_combine_reduce(__gm__ uint8_t* buffer, __gm__ rms
                     }
                     pending.cursor = cursor;
                 }
-                if (pending.count < kCombinePendingWindow and state.token_idx < num_tokens) {
+                if (pending.count < kPendingCapacity and state.token_idx < num_tokens) {
                     if (pending.speculative) {
                         const uint32_t idx = pending.count;
                         refill_one();
@@ -498,7 +510,7 @@ __aicore__ inline bool advance_combine_reduce(__gm__ uint8_t* buffer, __gm__ rms
                             return true;
                     } else {
                         const uint32_t old_count = pending.count;
-                        while (pending.count < kCombinePendingWindow and state.token_idx < num_tokens)
+                        while (pending.count < kPendingCapacity and state.token_idx < num_tokens)
                             refill_one();
                         probe_pending_tails(old_count);
                         for (uint32_t idx = old_count; idx < pending.count; ++ idx) {
@@ -768,8 +780,9 @@ __aicore__ __forceinline__ void combine_reduce(__gm__ uint8_t* buffer, __gm__ rm
     }
 
     if constexpr (kSentinel) {
+        constexpr uint32_t kPendingCapacity = combine_pending_capacity<kWorkspace>();
         struct {
-            struct { uint32_t tok = ~0u, valid = 0, tail_pending = 0; } items[kPreloadStages ? kCombinePendingWindow : 1]{};
+            struct { uint32_t tok = ~0u, valid = 0, tail_pending = 0; } items[kPreloadStages ? kPendingCapacity : 1]{};
             uint32_t count = 0, cursor = 0;
             uint32_t meta_loaded = 0, meta_pos = 0;
             bool meta_waiting = false;
@@ -781,7 +794,7 @@ __aicore__ __forceinline__ void combine_reduce(__gm__ uint8_t* buffer, __gm__ rm
         pending.speculative = not DEEP_GEMM_REMOTE_MTE_CORES or (aiv_idx & 1u) != 0 or num_tokens > kSmallCombineTokens;
         if constexpr (kPreloadStages > 0) {
             if (reduce.num_remaining_tokens > 0) {
-                const uint32_t batch = min(reduce.num_remaining_tokens, kCombinePendingWindow);
+                const uint32_t batch = min(reduce.num_remaining_tokens, kPendingCapacity);
                 notify<PIPE_MTE3, PIPE_MTE2>(kTokenMetaUBEmpty);
                 wait<PIPE_MTE3, PIPE_MTE2>(kTokenMetaUBEmpty);
                 asc_copy_gm2ub_align(ub_token_meta.ptr(),
