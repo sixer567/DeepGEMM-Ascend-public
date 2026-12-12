@@ -59,7 +59,7 @@ __aicore__ inline bool is_block_ready(__gm__ uint8_t* buffer, layout::ProgressSt
     // Each shard increases monotonically; their sum cannot publish readiness early
     uint32_t completed = 0;
     #pragma unroll
-    for (uint32_t shard_idx = 0; shard_idx < layout::kNumProgressShards; ++ shard_idx)
+    for (uint32_t shard_idx = 0; shard_idx < kConfig.get_num_progress_shards(stage); ++ shard_idx)
         completed += asc_load_dev(kWorkspace.progress.blocks.template get_ptr<uint8_t>(buffer,
             kConfig.get_progress_idx(stage, progress_slot_idx, shard_idx, kWorkspace.num_max_progress_blocks)));
     return completed >= num_expected_completions;

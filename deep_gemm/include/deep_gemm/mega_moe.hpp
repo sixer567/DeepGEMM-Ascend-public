@@ -1011,7 +1011,8 @@ __aicore__ inline void aiv0_linear1_epilogue(__gm__ uint8_t* buffer, uint32_t nu
     sched::LinearTaskState schedule{};
     sched::ExpertCursor<kWorkspace, kLowLatency> expert{.rank_idx = rank_idx};
     const auto publish_block_progress = [&](layout::ProgressStage stage, uint32_t slot_idx) __aicore__ {
-        const auto progress = kWorkspace.progress.blocks.get_ptr(buffer, kConfig.get_progress_idx(stage, slot_idx, core_idx % layout::kNumProgressShards, kWorkspace.num_max_progress_blocks));
+        const uint32_t shard_idx = core_idx % kConfig.get_num_progress_shards(stage);
+        const auto progress = kWorkspace.progress.blocks.get_ptr(buffer, kConfig.get_progress_idx(stage, slot_idx, shard_idx, kWorkspace.num_max_progress_blocks));
         // FIX has retired; only the other stages need to follow MTE3 stores.
         if (stage == layout::kLinear2Ready) {
             asc_atomic_add(progress, uint32_t{1});
@@ -1700,7 +1701,8 @@ __aicore__ inline void aiv1_epilogue_comm(__gm__ uint8_t* buffer, __gm__ rmsnorm
 
     wait<PIPE_MTE2, PIPE_S>(kPeerOffsetsFull);
     const auto publish_block_progress = [&](layout::ProgressStage stage, uint32_t slot_idx) __aicore__ {
-        const auto progress = kWorkspace.progress.blocks.get_ptr(buffer, kConfig.get_progress_idx(stage, slot_idx, core_idx % layout::kNumProgressShards, kWorkspace.num_max_progress_blocks));
+        const uint32_t shard_idx = core_idx % kConfig.get_num_progress_shards(stage);
+        const auto progress = kWorkspace.progress.blocks.get_ptr(buffer, kConfig.get_progress_idx(stage, slot_idx, shard_idx, kWorkspace.num_max_progress_blocks));
         // FIX has retired; only the other stages need to follow MTE3 stores.
         if (stage == layout::kLinear2Ready) {
             asc_atomic_add(progress, uint32_t{1});
@@ -2502,9 +2504,17 @@ __global__ __mix__(1, 2) void mega_moe_impl(__gm__ rmsnorm_type* output, __gm__ 
                                             , __gm__ void* urma_channels, __gm__ int32_t* urma_rows
 #endif
                                             ) {
+    // All Combine senders poll the same GMM2 block. A single counter makes
+    // each small native-MTE poll one GM read after the producers retire FIX.
+#if DEEP_GEMM_COMBINE_URMA
+    constexpr uint32_t kLinear2ProgressShards = layout::kNumProgressShards;
+#else
+    constexpr uint32_t kLinear2ProgressShards = kLowLatency and kNumRanks == 64 and kNumMaxTokensPerRank <= 128
+        ? 1u : layout::kNumProgressShards;
+#endif
     static constexpr layout::Workspace kWorkspace{
         {kNumRanks, kNumExperts, kNumSharedExperts, kNumMaxTokensPerRank, kNumTopk, kHidden, kIntermediateHidden,
-         static_cast<layout::PodUnionSync>(kPodUnionSync), DEEP_GEMM_NATIVE_A4},
+         static_cast<layout::PodUnionSync>(kPodUnionSync), DEEP_GEMM_NATIVE_A4, kLinear2ProgressShards},
         kNumMaxProgressBlocks, {kReserveTopk, kReserveTokens, kReserveHidden}};
     constexpr auto& kConfig = kWorkspace.config;
     static_assert(kWorkspace.num_max_progress_blocks >= kConfig.get_num_max_progress_blocks());
