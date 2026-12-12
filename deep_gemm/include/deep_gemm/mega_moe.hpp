@@ -2475,6 +2475,8 @@ __aicore__ inline void aiv1_epilogue_comm(__gm__ uint8_t* buffer, __gm__ rmsnorm
     });
     asc_sync_data_barrier(DSB_DDR);
 #else
+    constexpr bool kDeferPushDrain = kSentinel and not kRMSNorm and kConfig.num_ranks == 64 and
+                                     kConfig.num_max_tokens_per_rank <= 128 and kConfig.pod_union_sync == layout::PodUnionSync::kOff;
     if constexpr (kSentinel) {
         // Drain issued shared Linear2 tasks before MTE3 drain so AIV0 leaves the quiet-phase gate immediately.
         while (epi.phase != sched::BlockPhase::kDone and
@@ -2482,11 +2484,16 @@ __aicore__ inline void aiv1_epilogue_comm(__gm__ uint8_t* buffer, __gm__ rmsnorm
             advance_epilogue(true);
         if (epi.phase == sched::BlockPhase::kNone)
             advance_epilogue(true);
-        // Drain this AIV1's own MTE3 stores (pulls, SwiGLU, combine pushes) before combine_reduce reuses UB.
-        const auto drain_trace = timer.begin(AIV_COMBINE_MTE_DRAIN);
-        notify<PIPE_MTE3, PIPE_S>(kCommDone);
-        wait<PIPE_MTE3, PIPE_S>(kCommDone);
-        timer.finish(AIV_COMBINE_MTE_DRAIN, drain_trace);
+        if constexpr (kDeferPushDrain) {
+            // kTokenMetaUBEmpty and kReduceEmpty order MTE2's first writes to reused UB.
+            // Let the scalar lane service shared GMM2 while those writes wait on MTE3.
+            notify<PIPE_MTE3, PIPE_S>(kCommDone);
+        } else {
+            const auto drain_trace = timer.begin(AIV_COMBINE_MTE_DRAIN);
+            notify<PIPE_MTE3, PIPE_S>(kCommDone);
+            wait<PIPE_MTE3, PIPE_S>(kCommDone);
+            timer.finish(AIV_COMBINE_MTE_DRAIN, drain_trace);
+        }
     } else if constexpr (kLowLatency) {
         if constexpr (not kRMSNorm)
             notify<PIPE_MTE3, PIPE_MTE2, final_reduce_stages<kWorkspace, false, rmsnorm_type>()>(kReduceEmpty);
@@ -2517,6 +2524,10 @@ __aicore__ inline void aiv1_epilogue_comm(__gm__ uint8_t* buffer, __gm__ rmsnorm
         }
         return epi.phase == sched::BlockPhase::kDone;
     });
+    if constexpr (kDeferPushDrain) {
+        TimerScope<kTimer> trace(timer, AIV_COMBINE_MTE_DRAIN);
+        wait<PIPE_MTE3, PIPE_S>(kCommDone);
+    }
     if constexpr (kSentinel)
         asc_sync_data_barrier(DSB_DDR);
 #endif
