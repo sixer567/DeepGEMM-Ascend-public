@@ -347,7 +347,7 @@ __aicore__ inline bool advance_combine_reduce(__gm__ uint8_t* buffer, __gm__ rms
 #if DEEP_GEMM_COMBINE_URMA
             constexpr bool kCheck512BOnly = (kRowBytes % 512 == 0);
 #else
-            constexpr bool kCheck512BOnly = false;
+            constexpr bool kCheck512BOnly = kConfig.num_ranks == 64 and kRowBytes % 512 == 0;
 #endif
             uint32_t ring_item[kPreloadStages];
             uint32_t ring_stage[kPreloadStages];
@@ -795,7 +795,9 @@ __aicore__ __forceinline__ void combine_reduce(__gm__ uint8_t* buffer, __gm__ rm
                 constexpr uint32_t kSentinelChunkBytes = (not kRMSNorm and kResetRowBytes % 512 == 0) ? 512u : static_cast<uint32_t>(sizeof(vector_uint32_t));
                 constexpr uint32_t kSentinelWriteBytes = (not kRMSNorm and kResetRowBytes % 512 == 0) ? kDataBlockBytes : static_cast<uint32_t>(sizeof(vector_uint32_t));
 #else
-                constexpr uint32_t kSentinelChunkBytes = (not kRMSNorm and kResetRowBytes % kL2SectorBytes == 0) ? kL2SectorBytes : static_cast<uint32_t>(sizeof(vector_uint32_t));
+                constexpr uint32_t kGranularity = kConfig.num_ranks == 64 and kResetRowBytes % 512 == 0 ? 512u : kL2SectorBytes;
+                constexpr uint32_t kSentinelChunkBytes = (not kRMSNorm and kResetRowBytes % kGranularity == 0) ?
+                    kGranularity : static_cast<uint32_t>(sizeof(vector_uint32_t));
                 constexpr uint32_t kSentinelWriteBytes = (not kRMSNorm and kResetRowBytes % kL2SectorBytes == 0) ? kDataBlockBytes : static_cast<uint32_t>(sizeof(vector_uint32_t));
 #endif
                 constexpr uint32_t kChunksPerRow = kResetRowBytes / kSentinelChunkBytes;
@@ -1621,7 +1623,12 @@ __aicore__ inline void aiv1_epilogue_comm(__gm__ uint8_t* buffer, __gm__ rmsnorm
 
     // Progress stays separate; push and early reduction share only the optional stages
     constexpr ub_ptr<uint32_t> ub_progress_delta(1, kNumUBAlignmentBytes / sizeof(uint32_t), aligned(ub_offsets.offset(1), kNumUBAlignmentBytes));
-    constexpr ub_ptr<bfloat16_t> ub_push_token(1, kConfig.hidden, ub_progress_delta.offset(1));
+    constexpr bool kAlignedCombine = kLowLatency and kConfig.num_ranks == 64 and kConfig.hidden * sizeof(bfloat16_t) % 512 == 0;
+    constexpr uint32_t kPushBase = kAlignedCombine ? aligned(ub_progress_delta.offset(1), 512u) : ub_progress_delta.offset(1);
+    constexpr ub_ptr<bfloat16_t> ub_push_token(1, kConfig.hidden, kPushBase);
+    static_assert(not kAlignedCombine or (kWorkspace.routed.output.offset % 512 == 0 and
+        kWorkspace.combine_input.offset % 512 == 0 and kWorkspace.combine_bank_elems * sizeof(bfloat16_t) % 512 == 0 and
+        ub_push_token.addr % 512 == 0 and ub_push_token.size_per_stage() % 512 == 0));
     constexpr ub_ptr<uint64_t> ub_ready_sentinel(1, kDataBlockBytes / sizeof(uint64_t), UBSizeBytes - kDataBlockBytes);
     constexpr uint32_t kPushUBEnd = (kLowLatency and not kSentinel) ? ub_ready_sentinel.addr : UBSizeBytes;
     static_assert(ub_push_token.offset(kNumPushStagesWithEarlyReduce) <= kPushUBEnd, "AIV1 push UB overflow");
