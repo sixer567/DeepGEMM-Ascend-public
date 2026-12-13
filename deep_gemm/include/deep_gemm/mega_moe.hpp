@@ -742,6 +742,14 @@ __aicore__ __forceinline__ void combine_reduce(__gm__ uint8_t* buffer, __gm__ rm
             uint32_t streak = 0;
         } pending{};
         pending.speculative = true;
+#if !DEEP_GEMM_COMBINE_URMA && !DEEP_GEMM_NATIVE_A4
+        if constexpr (kPreloadStages > 0 and kConfig.num_ranks == 64 and
+                      kConfig.num_max_tokens_per_rank <= 128 and kConfig.pod_union_sync == layout::PodUnionSync::kOff) {
+            // AIV0 can reach reduce while peers are still sending. Probe the first
+            // pending routes before staging whole rows; the vector check still covers every sector.
+            pending.speculative = (aiv_idx & 1u) != 0;
+        }
+#endif
         if constexpr (kPreloadStages > 0) {
             if (reduce.num_remaining_tokens > 0) {
                 const uint32_t batch = min(reduce.num_remaining_tokens, kCombinePendingWindow);
@@ -2168,6 +2176,10 @@ __aicore__ inline void aiv1_epilogue_comm(__gm__ uint8_t* buffer, __gm__ rmsnorm
     };
     CombinePushState push{.expert = {.rank_idx = rank_idx}, .m_idx_in_block = core_idx};
 
+    constexpr bool kTracePushRows = kTimer and !DEEP_GEMM_COMBINE_URMA and kLowLatency and
+        kConfig.num_ranks == 64 and kConfig.num_max_tokens_per_rank <= 128 and
+        kConfig.pod_union_sync == layout::PodUnionSync::kOff;
+
     // Send BF16 rows
     const auto advance_combine_push = [&]() __aicore__ {
         if (push.pool_block_idx == num_routed_m_blocks)
@@ -2197,6 +2209,8 @@ __aicore__ inline void aiv1_epilogue_comm(__gm__ uint8_t* buffer, __gm__ rmsnorm
         const auto src_block = routed_output + kConfig.get_ring_m_idx(pool_block_idx) * kConfig.hidden;
 
         for (uint32_t step_idx = 0; step_idx < (kLowLatency ? 1u : kNumCommRowsPerStep) and push.m_idx_in_block < push.valid_m; ++ step_idx) {
+            if constexpr (kTracePushRows)
+                combine_start = asc_get_system_cycle();
             const uint32_t m_idx_in_block = push.m_idx_in_block;
             push.m_idx_in_block += kNumAICores;
             const uint32_t stage_idx = push.stage_idx;
@@ -2228,7 +2242,7 @@ __aicore__ inline void aiv1_epilogue_comm(__gm__ uint8_t* buffer, __gm__ rmsnorm
             }
 #endif
 
-            if constexpr (kTimer)
+            if constexpr (kTimer and not kTracePushRows)
                 if (combine_rows++ == 0)
                     combine_start = asc_get_system_cycle();
             // Load a BF16 output row
@@ -2246,10 +2260,12 @@ __aicore__ inline void aiv1_epilogue_comm(__gm__ uint8_t* buffer, __gm__ rmsnorm
             copy_ub_to_gm(dst, ub_push_token[stage_idx].ptr(), 1, kConfig.hidden,
                           kConfig.hidden * sizeof(bfloat16_t), asc_store_l2_cache_mode::NOTALLOC_CLEAN);
             asc_unlock(PIPE_MTE3, stage_idx);
+            if constexpr (kTracePushRows)
+                timer.complete(AIV_COMBINE_BLOCK, combine_start, pool_block_idx, 1);
         }
 
         if (push.m_idx_in_block >= push.valid_m) {
-            if constexpr (kTimer) {
+            if constexpr (kTimer and not kTracePushRows) {
                 if (combine_rows != 0) {
                     timer.complete(AIV_COMBINE_BLOCK, combine_start, pool_block_idx, combine_rows,
                                    0, v4_mixed ? v4_pass : 0);
