@@ -49,8 +49,16 @@ int main() {
     sender.complete(AIV_COMBINE_BLOCK, cycle, 3, 4, 0, 2);
     sender.observe_tag(AIV_COMBINE_MTE_PREFIX, 1, 16);
     assert(data[OBS_TAG_BASE + 2 * MAX_DYNAMIC_ITER + 1] == 34);
+    sender.record_interval(AIV_COMBINE_MTE2_ISSUE, 100, 130);
+    sender.record_interval(AIV_COMBINE_MTE3_ISSUE, 150, 300);
     sender.flush();
     const auto counts = N_TIMING_COUNTER + 2 * DYNAMIC_ITER_PER_CORE;
+    for (auto type : {AIV_COMBINE_MTE2_ISSUE, AIV_COMBINE_MTE3_ISSUE}) {
+        const auto pos = 2 * COUNTERS_PER_CORE + 2 * (FIXED_TIMING_COUNT + type * MAX_DYNAMIC_ITER);
+        assert(data[counts + type] == 1);
+        assert(data[pos] == (type == AIV_COMBINE_MTE2_ISSUE ? 100 : 150));
+        assert(data[pos + 1] == (type == AIV_COMBINE_MTE2_ISSUE ? 130 : 300));
+    }
     assert(data[counts + AIV_DISPATCH_BLOCK] == 1 && data[counts + AIV_COMBINE_BLOCK] == 2);
     assert(data[WORK_TAG_BASE] == (3LL | (8LL << 40) | (1LL << 50) | (2LL << 52)));
     assert(data[WORK_TAG_BASE + MAX_DYNAMIC_ITER] == (5LL | (17LL << 24) | (256LL << 40)));

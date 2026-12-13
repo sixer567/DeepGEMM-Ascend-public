@@ -2252,23 +2252,34 @@ __aicore__ inline void aiv1_epilogue_comm(__gm__ uint8_t* buffer, __gm__ rmsnorm
             if constexpr (kTimer and not kTracePushRows)
                 if (combine_rows++ == 0)
                     combine_start = asc_get_system_cycle();
+            const bool trace_tail = kTracePushRows and kConfig.num_max_tokens_per_rank == 128 and
+                                    pool_block_idx + 1 == num_routed_m_blocks;
+            const int64_t mte2_start = trace_tail ? asc_get_system_cycle() : 0;
             // Load a BF16 output row
             asc_lock(PIPE_MTE2, stage_idx);
             copy_gm_to_ub(ub_push_token[stage_idx], src,
                           kConfig.hidden * sizeof(bfloat16_t), asc_load_l2_cache_mode::NOTALLOC_DROP);
             asc_unlock(PIPE_MTE2, stage_idx);
+            const int64_t mte2_end = trace_tail ? asc_get_system_cycle() : 0;
 
             const auto dst = layout::SymBuffer::map(
                 kWorkspace.combine_input.get_ptr(buffer, active_bank_elems + static_cast<uint64_t>(combine_m_idx) * kConfig.hidden),
                 dst_rank_idx, ub_offsets.ptr());
 
             // Push the BF16 row to its source rank through the mapped UBMEM address
+            const int64_t mte3_start = trace_tail ? asc_get_system_cycle() : 0;
             asc_lock(PIPE_MTE3, stage_idx);
             copy_ub_to_gm(dst, ub_push_token[stage_idx].ptr(), 1, kConfig.hidden,
                           kConfig.hidden * sizeof(bfloat16_t), asc_store_l2_cache_mode::NOTALLOC_CLEAN);
             asc_unlock(PIPE_MTE3, stage_idx);
-            if constexpr (kTracePushRows)
+            if constexpr (kTracePushRows) {
+                const int64_t mte3_end = trace_tail ? asc_get_system_cycle() : 0;
                 timer.complete(AIV_COMBINE_BLOCK, combine_start, pool_block_idx, 1);
+                if (trace_tail) {
+                    timer.record_interval(AIV_COMBINE_MTE2_ISSUE, mte2_start, mte2_end);
+                    timer.record_interval(AIV_COMBINE_MTE3_ISSUE, mte3_start, mte3_end);
+                }
+            }
         }
 
         if (push.m_idx_in_block >= push.valid_m) {

@@ -52,19 +52,27 @@ public:
         asc_store_dev(data_ + OBS_TAG_BASE + ((lane_ / 3) * 3 + family) * MAX_DYNAMIC_ITER + index,
                       ((static_cast<int64_t>(block) + 1) << 1) | static_cast<int64_t>(shared));
     }
+    __aicore__ uint32_t record_interval(DynamicTimingType type, int64_t start, int64_t end) {
+        if (data_ == nullptr or lane_ >= N_CORE_COUNT)
+            return MAX_DYNAMIC_ITER;
+        const uint32_t index = counts_[type]++;
+        if (index < MAX_DYNAMIC_ITER) {
+            const uint32_t slot = FIXED_TIMING_COUNT + type * MAX_DYNAMIC_ITER + index;
+            auto pair = data_ + lane_ * COUNTERS_PER_CORE + 2 * slot;
+            asc_store_dev(pair, start);
+            asc_store_dev(pair + 1, end);
+        }
+        return index;
+    }
     // One record per nonempty visit. A mixed M-block may be visited twice.
     __aicore__ void complete(DynamicTimingType type, int64_t start, uint32_t block, uint32_t rows,
                              uint32_t n = 0, uint32_t pass = 0, uint32_t pairs = 0) {
         const int64_t end = static_cast<int64_t>(asc_get_system_cycle());
         if (data_ == nullptr or lane_ >= N_CORE_COUNT or (lane_ % 3 != 2 and !(lane_ % 3 == 1 and (type == AIV_SWIGLU_TILE or type == AIV_SHARED_SWIGLU_TILE))) or rows == 0)
             return;
-        const uint32_t index = counts_[type]++;
+        const uint32_t index = record_interval(type, start, end);
         if (index >= MAX_DYNAMIC_ITER)
             return;
-        const uint32_t slot = FIXED_TIMING_COUNT + type * MAX_DYNAMIC_ITER + index;
-        auto pair = data_ + lane_ * COUNTERS_PER_CORE + 2 * slot;
-        asc_store_dev(pair, start);
-        asc_store_dev(pair + 1, end);
         // Keep field widths and family order in sync with timer.py.
         const uint32_t family = type == AIV_DISPATCH_BLOCK ? 0 : type == AIV_SWIGLU_TILE ? 1 :
                                 type == AIV_SHARED_SWIGLU_TILE ? 2 : 3;

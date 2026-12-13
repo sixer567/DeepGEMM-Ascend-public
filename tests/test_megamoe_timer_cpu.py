@@ -272,6 +272,19 @@ class TimerTests(unittest.TestCase):
         self.assertEqual(blocks[2][9]['completion'], 'AIV1_combine_sent_submitted')
         self.assertEqual(blocks[3][9]['completion'], 'AIV1_mte_row_stores_submitted')
 
+    def test_tail_row_issue_slots_are_lane_specific(self):
+        raw = Raw()
+        for lane in (0, 2):
+            raw.event(lane, 'AIC_SHARED_GMM1_ISSUE', 1200, 1310)
+            raw.event(lane, 'AIC_SHARED_GMM2_ISSUE', 1380, 1700)
+        events = [(e[2], e[3], e[5], e[6]) for e in timer.decode(raw) if e[4] == 0]
+        self.assertEqual(events, [
+            ('AIC', 'AIC_SHARED_GMM1_ISSUE', 1200, 1310),
+            ('AIC', 'AIC_SHARED_GMM2_ISSUE', 1380, 1700),
+            ('AIV1', 'AIV_COMBINE_MTE2_ISSUE', 1200, 1310),
+            ('AIV1', 'AIV_COMBINE_MTE3_ISSUE', 1380, 1700),
+        ])
+
     def test_swiglu_ends_on_its_own_lane_without_a_gmm2_observation(self):
         raw = Raw()
         raw.event(2, 'AIV_SWIGLU_TILE', 1500, 1800, tile=0, n=0)

@@ -145,6 +145,11 @@ def _decode(raw, rank):
                 raise ValueError(f'rank {rank} lane {lane}: invalid {family}[{index}] range {start}, {end}')
             if protocol in (9, 11) and lane_idx == 2 and family == 'AIV_GMM1_PROLOGUE_ISSUE':
                 family = 'AIV_SHARED_INPUT_EXPAND'
+            if protocol == 11 and lane_idx == 2:
+                if family == 'AIC_SHARED_GMM1_ISSUE':
+                    family = 'AIV_COMBINE_MTE2_ISSUE'
+                elif family == 'AIC_SHARED_GMM2_ISSUE':
+                    family = 'AIV_COMBINE_MTE3_ISSUE'
             if protocol in (9, 11) and family in ('AIV_SWIGLU_TILE', 'AIV_SHARED_SWIGLU_TILE'):
                 allowed = (1, 2)
             elif family.startswith('AIC_'):
