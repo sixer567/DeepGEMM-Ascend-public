@@ -1606,7 +1606,12 @@ __aicore__ inline void aiv1_epilogue_comm(__gm__ uint8_t* buffer, __gm__ rmsnorm
 
     // Progress stays separate; push and early reduction share only the optional stages
     constexpr ub_ptr<uint32_t> ub_progress_delta(1, kNumUBAlignmentBytes / sizeof(uint32_t), aligned(ub_offsets.offset(1), kNumUBAlignmentBytes));
-    constexpr ub_ptr<bfloat16_t> ub_push_token(1, kConfig.hidden, ub_progress_delta.offset(1));
+    constexpr bool kAlignedCombine = kLowLatency and kConfig.num_ranks == 64 and kConfig.hidden * sizeof(bfloat16_t) % 512 == 0;
+    constexpr uint32_t kPushBase = kAlignedCombine ? aligned(ub_progress_delta.offset(1), 512u) : ub_progress_delta.offset(1);
+    constexpr ub_ptr<bfloat16_t> ub_push_token(1, kConfig.hidden, kPushBase);
+    static_assert(not kAlignedCombine or (kWorkspace.routed.output.offset % 512 == 0 and
+        kWorkspace.combine_input.offset % 512 == 0 and kWorkspace.combine_bank_elems * sizeof(bfloat16_t) % 512 == 0 and
+        ub_push_token.addr % 512 == 0 and ub_push_token.size_per_stage() % 512 == 0));
     constexpr ub_ptr<uint64_t> ub_ready_sentinel(1, kDataBlockBytes / sizeof(uint64_t), UBSizeBytes - kDataBlockBytes);
     constexpr uint32_t kPushUBEnd = (kLowLatency and not kSentinel) ? ub_ready_sentinel.addr : UBSizeBytes;
     static_assert(ub_push_token.offset(kNumPushStagesWithEarlyReduce) <= kPushUBEnd, "AIV1 push UB overflow");
@@ -2181,11 +2186,14 @@ __aicore__ inline void aiv1_epilogue_comm(__gm__ uint8_t* buffer, __gm__ rmsnorm
             const auto src = src_block + m_idx_in_block * kConfig.hidden;
             const uint32_t dst_rank_idx = combine_metadata >> 24;
 #if DEEP_GEMM_COMBINE_URMA
-            // Keep V0 placement until the last routed pool block. Split eligible peers by rank parity.
-            const bool tail_mte = DEEP_GEMM_LAST_BLOCK_MTE_PERCENT != 0 and (num_tokens == 64 or num_tokens == 128) and
-                pool_block_idx + 1 == num_routed_m_blocks and
-                (DEEP_GEMM_LAST_BLOCK_MTE_PERCENT == 100 or ((rank_idx ^ dst_rank_idx) & 1u) == 0);
-            if (jetty.has_peer(dst_rank_idx) and not tail_mte) {
+            const bool tail = DEEP_GEMM_LAST_BLOCK_MTE_PERCENT != 0 and (num_tokens == 64 or num_tokens == 128) and
+                pool_block_idx + 1 == num_routed_m_blocks;
+            const bool peer = jetty.has_peer(dst_rank_idx);
+            constexpr uint32_t kChunkChannels = 512 / sizeof(bfloat16_t);
+            constexpr uint32_t kHalfChannels = (kConfig.hidden / kChunkChannels / 2) * kChunkChannels;
+            const uint32_t mte_channels = not peer or (tail and DEEP_GEMM_LAST_BLOCK_MTE_PERCENT == 100) ?
+                kConfig.hidden : (tail and DEEP_GEMM_LAST_BLOCK_MTE_PERCENT == 50 ? kHalfChannels : 0);
+            if (mte_channels < kConfig.hidden) {
                 if (jetty.num_written_wqes == 0) {
                     if (jetty_state->head - jetty_state->start_head + batch_rows + 4 >= jetty_state->sq_depth or
                         jetty_state->completions - jetty_state->completed + 1 >= jetty_state->cq_depth) {
@@ -2198,12 +2206,15 @@ __aicore__ inline void aiv1_epilogue_comm(__gm__ uint8_t* buffer, __gm__ rmsnorm
                 }
                 const uint64_t dst_offset = kWorkspace.combine_input.offset +
                     (active_bank_elems + static_cast<uint64_t>(combine_m_idx) * kConfig.hidden) * sizeof(bfloat16_t);
-                jetty_state->head = jetty.write_at(jetty_state->head, dst_rank_idx, dst_offset, src,
-                                                  kConfig.hidden * sizeof(bfloat16_t));
+                jetty_state->head = jetty.write_at(jetty_state->head, dst_rank_idx, dst_offset + mte_channels * sizeof(bfloat16_t),
+                                                  src + mte_channels, (kConfig.hidden - mte_channels) * sizeof(bfloat16_t));
                 if (jetty.num_written_wqes == min(batch_rows, jetty_state->sq_depth - 4))
                     submit_urma(false);
-                continue;
+                if (mte_channels == 0)
+                    continue;
             }
+#else
+            constexpr uint32_t mte_channels = kConfig.hidden;
 #endif
 
             if constexpr (kTimer)
@@ -2212,7 +2223,7 @@ __aicore__ inline void aiv1_epilogue_comm(__gm__ uint8_t* buffer, __gm__ rmsnorm
             // Load a BF16 output row
             asc_lock(PIPE_MTE2, stage_idx);
             copy_gm_to_ub(ub_push_token[stage_idx], src,
-                          kConfig.hidden * sizeof(bfloat16_t), asc_load_l2_cache_mode::NOTALLOC_DROP);
+                          mte_channels * sizeof(bfloat16_t), asc_load_l2_cache_mode::NOTALLOC_DROP);
             asc_unlock(PIPE_MTE2, stage_idx);
 
             const auto dst = layout::SymBuffer::map(
@@ -2221,8 +2232,8 @@ __aicore__ inline void aiv1_epilogue_comm(__gm__ uint8_t* buffer, __gm__ rmsnorm
 
             // Push the BF16 row to its source rank through the mapped UBMEM address
             asc_lock(PIPE_MTE3, stage_idx);
-            copy_ub_to_gm(dst, ub_push_token[stage_idx].ptr(), 1, kConfig.hidden,
-                          kConfig.hidden * sizeof(bfloat16_t), asc_store_l2_cache_mode::NOTALLOC_CLEAN);
+            copy_ub_to_gm(dst, ub_push_token[stage_idx].ptr(), 1, mte_channels,
+                          mte_channels * sizeof(bfloat16_t), asc_store_l2_cache_mode::NOTALLOC_CLEAN);
             asc_unlock(PIPE_MTE3, stage_idx);
         }
 

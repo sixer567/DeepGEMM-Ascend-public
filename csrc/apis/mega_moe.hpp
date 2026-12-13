@@ -225,6 +225,10 @@ static void fp8_fp4_mega_moe(
     DJ_HOST_ASSERT(sym_buffer.device() == y.device());
     DJ_HOST_ASSERT(sym_buffer_ptrs == handle.buffer_ptrs and
                    sym_buffer_ptrs[rank_idx] == reinterpret_cast<int64_t>(sym_buffer.data_ptr()));
+    if (num_ranks == 64 and hidden % 256 == 0) {
+        for (const auto peer_base : sym_buffer_ptrs)
+            DJ_HOST_ASSERT(peer_base % 512 == 0, "EP64 Combine requires 512-byte aligned peer buffer bases");
+    }
     DJ_HOST_ASSERT((y.scalar_type() == torch::kBFloat16 or y.scalar_type() == torch::kFloat32) and y.is_contiguous());
     DJ_HOST_ASSERT(y.device().type() == c10::DeviceType::PrivateUse1);
 

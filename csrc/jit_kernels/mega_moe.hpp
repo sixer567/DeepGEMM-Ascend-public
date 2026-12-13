@@ -45,6 +45,10 @@ static void launch_mega_moe(const MegaMoEArgs& args) {
     static const int last_block_mte_percent = deep_jit::get_env<int>("DG_LAST_BLOCK_MTE_PERCENT", 0);
     DJ_HOST_ASSERT(last_block_mte_percent == 0 or last_block_mte_percent == 50 or last_block_mte_percent == 100,
                    "DG_LAST_BLOCK_MTE_PERCENT supports 0, 50 or 100");
+    if (last_block_mte_percent and is_low_latency and config.num_ranks == 64) {
+        DJ_HOST_ASSERT(config.hidden % 256 == 0 and (last_block_mte_percent != 50 or config.hidden >= 512),
+                       "Last-block routing requires whole 512-byte chunks, with at least two for split rows");
+    }
     const auto code = std::format(R"(
 #define DEEP_GEMM_NATIVE_A4 {}
 #define DEEP_GEMM_COMBINE_URMA {}
