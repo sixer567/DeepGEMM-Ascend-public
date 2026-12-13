@@ -2180,13 +2180,36 @@ __aicore__ inline void aiv1_epilogue_comm(__gm__ uint8_t* buffer, __gm__ rmsnorm
         kConfig.num_ranks == 64 and kConfig.num_max_tokens_per_rank <= 128 and
         kConfig.pod_union_sync == layout::PodUnionSync::kOff;
 
+    const auto push_block_ready = [&]() __aicore__ {
+        const uint32_t slot = num_shared_m_blocks + push.pool_block_idx;
+        constexpr uint32_t kExpected = kConfig.get_num_linear2_n_blocks();
+#if !DEEP_GEMM_COMBINE_URMA && !DEEP_GEMM_NATIVE_A4
+        constexpr uint32_t kShards = layout::kNumProgressShards;
+        // Each domain assigns this block's consecutive N tasks cyclically to its cores.
+        constexpr uint32_t kMinPerShard = (kExpected / kNumLocalityDomains / kShards) * kNumLocalityDomains;
+        if constexpr (kDeferPushDrain and kNumAICoresPerDomain % kShards == 0 and kMinPerShard > 0) {
+            const auto read_shard = [&](uint32_t shard) __aicore__ {
+                return asc_load_dev(kWorkspace.progress.blocks.template get_ptr<uint8_t>(buffer,
+                    kConfig.get_progress_idx(layout::kLinear2Ready, slot, shard, kWorkspace.num_max_progress_blocks)));
+            };
+            const uint32_t first = core_idx % kShards;
+            uint32_t completed = read_shard(first);
+            if (completed < kMinPerShard)
+                return false;
+            #pragma unroll
+            for (uint32_t i = 1; i < kShards; ++i)
+                completed += read_shard((first + i) % kShards);
+            return completed >= kExpected;
+        }
+#endif
+        return comm::is_block_ready<kWorkspace>(buffer, layout::kLinear2Ready, slot, kExpected);
+    };
+
     // Send BF16 rows
     const auto advance_combine_push = [&]() __aicore__ {
         if (push.pool_block_idx == num_routed_m_blocks)
             return;
-        if (push.m_idx_in_block == core_idx and not comm::is_block_ready<kWorkspace>(
-                buffer, layout::kLinear2Ready, num_shared_m_blocks + push.pool_block_idx,
-                kConfig.get_num_linear2_n_blocks())) {
+        if (push.m_idx_in_block == core_idx and not push_block_ready()) {
 #if DEEP_GEMM_COMBINE_URMA
             // 等下一块 GMM2 时先发已有行，避免把链路工作堆到 sentinel 前。
             if (jetty.num_written_wqes >= overlap_rows)
