@@ -2248,6 +2248,13 @@ __aicore__ inline void aiv1_epilogue_comm(__gm__ uint8_t* buffer, __gm__ rmsnorm
             push.m_idx_in_block = core_idx;
             ++ push.pool_block_idx;
 
+#if DEEP_GEMM_COMBINE_URMA && DEEP_GEMM_LAST_BLOCK_MTE_PERCENT == 100
+            if constexpr (kLowLatency and kConfig.num_ranks == 64 and kConfig.pod_union_sync == layout::PodUnionSync::kOff) {
+                // Submit the prefix checkpoint while the final block can still overlap its CQE.
+                if ((num_tokens == 64 or num_tokens == 128) and push.pool_block_idx + 1 == num_routed_m_blocks)
+                    submit_urma(true);
+            }
+#endif
             // Enqueue completion publication after this batch's stores, including empty row owners
             if ((not kConfig.pod_union_fixed_m or not v4_mixed or v4_pass == 2) and
                 (not kLowLatency or num_routed_m_blocks > kConfig.get_num_ring_blocks()) and
