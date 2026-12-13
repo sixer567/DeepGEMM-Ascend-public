@@ -1756,9 +1756,20 @@ __aicore__ inline void aiv1_epilogue_comm(__gm__ uint8_t* buffer, __gm__ rmsnorm
     bool metadata_ready = false;
     const auto routed_m_block_count_ptr = kWorkspace.routed_m_block_count.get_ptr(buffer);
 
+    constexpr bool kSendReadyHalf = !DEEP_GEMM_COMBINE_URMA and !DEEP_GEMM_NATIVE_A4 and kAlignedCombine and
+        not kRMSNorm and kConfig.pod_union_sync == layout::PodUnionSync::kOff and kConfig.num_max_tokens_per_rank <= 128 and
+        kConfig.hidden * sizeof(bfloat16_t) % 1024 == 0;
+    const auto split_block = [&](uint32_t block) __aicore__ {
+        return kSendReadyHalf and num_routed_m_blocks >= 2 and num_routed_m_blocks <= kConfig.get_num_ring_blocks() and
+            block == num_routed_m_blocks - 2;
+    };
+    static_assert(kNumLocalityDomains == 2 and layout::kNumProgressShards == 4);
     wait<PIPE_MTE2, PIPE_S>(kPeerOffsetsFull);
     const auto publish_block_progress = [&](layout::ProgressStage stage, uint32_t slot_idx) __aicore__ {
-        const auto progress = kWorkspace.progress.blocks.get_ptr(buffer, kConfig.get_progress_idx(stage, slot_idx, core_idx % layout::kNumProgressShards, kWorkspace.num_max_progress_blocks));
+        uint32_t shard = core_idx % layout::kNumProgressShards;
+        if (stage == layout::kLinear2Ready and slot_idx >= num_shared_m_blocks and split_block(slot_idx - num_shared_m_blocks))
+            shard = (core_idx / kNumAICoresPerDomain) * 2 + core_idx % 2;
+        const auto progress = kWorkspace.progress.blocks.get_ptr(buffer, kConfig.get_progress_idx(stage, slot_idx, shard, kWorkspace.num_max_progress_blocks));
         // FIX has retired; only the other stages need to follow MTE3 stores.
         if (stage == layout::kLinear2Ready) {
             asc_atomic_add(progress, uint32_t{1});
@@ -2175,6 +2186,7 @@ __aicore__ inline void aiv1_epilogue_comm(__gm__ uint8_t* buffer, __gm__ rmsnorm
     };
 
     struct CombinePushState {
+        uint32_t parts = 3, sent_parts = 0;  // Bits 0 and 1 cover the two contiguous output domains.
         sched::ExpertCursor<kWorkspace, kLowLatency> expert;
         uint32_t stage_idx = 0;
         uint32_t pool_block_idx = 0;
@@ -2191,19 +2203,32 @@ __aicore__ inline void aiv1_epilogue_comm(__gm__ uint8_t* buffer, __gm__ rmsnorm
     const auto advance_combine_push = [&]() __aicore__ {
         if (push.pool_block_idx == num_routed_m_blocks)
             return;
-        if (push.m_idx_in_block == core_idx and not comm::is_block_ready<kWorkspace>(
-                buffer, layout::kLinear2Ready, num_shared_m_blocks + push.pool_block_idx,
-                kConfig.get_num_linear2_n_blocks())) {
-#if DEEP_GEMM_COMBINE_URMA
-            // 等下一块 GMM2 时先发已有行，避免把链路工作堆到 sentinel 前。
-            if (jetty.num_written_wqes >= overlap_rows)
-                submit_urma();
-#endif
-            return;
-        }
-
         const uint32_t pool_block_idx = push.pool_block_idx;
         if (push.m_idx_in_block == core_idx) {
+            const uint32_t slot = num_shared_m_blocks + pool_block_idx;
+            if (split_block(pool_block_idx)) {
+                uint32_t ready = 0;
+                #pragma unroll
+                for (uint32_t domain = 0; domain < 2; ++domain) {
+                    uint32_t count = 0;
+                    #pragma unroll
+                    for (uint32_t i = 0; i < 2; ++i)
+                        count += asc_load_dev(kWorkspace.progress.blocks.get_ptr(buffer, kConfig.get_progress_idx(
+                            layout::kLinear2Ready, slot, 2 * domain + i, kWorkspace.num_max_progress_blocks)));
+                    if (count >= kConfig.get_num_linear2_n_blocks() / 2)
+                        ready |= 1u << domain;
+                }
+                push.parts = ready & ~push.sent_parts;
+                if (!push.parts)
+                    return;
+            } else if (not comm::is_block_ready<kWorkspace>(buffer, layout::kLinear2Ready, slot,
+                                                            kConfig.get_num_linear2_n_blocks())) {
+#if DEEP_GEMM_COMBINE_URMA
+                if (jetty.num_written_wqes >= overlap_rows)
+                    submit_urma();
+#endif
+                return;
+            }
             uint32_t expert_m_begin;
             push.valid_m = push.expert.advance_to(buffer, pool_block_idx, &expert_m_begin);
             if (kConfig.pod_union_fixed_m and not lag_enabled) {
@@ -2252,10 +2277,11 @@ __aicore__ inline void aiv1_epilogue_comm(__gm__ uint8_t* buffer, __gm__ rmsnorm
             if constexpr (kTimer and not kTracePushRows)
                 if (combine_rows++ == 0)
                     combine_start = asc_get_system_cycle();
-            // Load a BF16 output row
+            const uint32_t first_col = kSendReadyHalf and push.parts == 2 ? kConfig.hidden / 2 : 0;
+            const uint32_t cols = kSendReadyHalf and push.parts != 3 ? kConfig.hidden / 2 : kConfig.hidden;
             asc_lock(PIPE_MTE2, stage_idx);
-            copy_gm_to_ub(ub_push_token[stage_idx], src,
-                          kConfig.hidden * sizeof(bfloat16_t), asc_load_l2_cache_mode::NOTALLOC_DROP);
+            copy_gm_to_ub(ub_push_token[stage_idx], src + first_col,
+                          cols * sizeof(bfloat16_t), asc_load_l2_cache_mode::NOTALLOC_DROP);
             asc_unlock(PIPE_MTE2, stage_idx);
 
             const auto dst = layout::SymBuffer::map(
@@ -2264,11 +2290,12 @@ __aicore__ inline void aiv1_epilogue_comm(__gm__ uint8_t* buffer, __gm__ rmsnorm
 
             // Push the BF16 row to its source rank through the mapped UBMEM address
             asc_lock(PIPE_MTE3, stage_idx);
-            copy_ub_to_gm(dst, ub_push_token[stage_idx].ptr(), 1, kConfig.hidden,
-                          kConfig.hidden * sizeof(bfloat16_t), asc_store_l2_cache_mode::NOTALLOC_CLEAN);
+            copy_ub_to_gm(dst + first_col, ub_push_token[stage_idx].ptr(), 1, cols,
+                          cols * sizeof(bfloat16_t), asc_store_l2_cache_mode::NOTALLOC_CLEAN);
             asc_unlock(PIPE_MTE3, stage_idx);
             if constexpr (kTracePushRows)
-                timer.complete(AIV_COMBINE_BLOCK, combine_start, pool_block_idx, 1);
+                timer.complete(AIV_COMBINE_BLOCK, combine_start, pool_block_idx, 1,
+                               push.parts != 3 and push.sent_parts == 0, push.parts == 3 ? 0 : push.parts);
         }
 
         if (push.m_idx_in_block >= push.valid_m) {
@@ -2280,6 +2307,13 @@ __aicore__ inline void aiv1_epilogue_comm(__gm__ uint8_t* buffer, __gm__ rmsnorm
                 }
             }
             push.m_idx_in_block = core_idx;
+            if constexpr (kSendReadyHalf) {
+                push.sent_parts |= push.parts;
+                if (push.sent_parts != 3)
+                    return;
+                push.sent_parts = 0;
+                push.parts = 3;
+            }
             ++ push.pool_block_idx;
 
             // Enqueue completion publication after this batch's stores, including empty row owners
@@ -2418,6 +2452,7 @@ __aicore__ inline void aiv1_epilogue_comm(__gm__ uint8_t* buffer, __gm__ rmsnorm
         const uint32_t prev_pull_blk = pull.pool_block_idx, prev_pull_m = pull.m_idx_in_block;
         const uint32_t prev_epi_done = epi.num_completed_gemms, prev_epi_m = epi.m_idx_in_block;
         const uint32_t prev_push_blk = push.pool_block_idx, prev_push_m = push.m_idx_in_block;
+        const uint32_t prev_sent_parts = push.sent_parts;
         if (not kLowLatency and metadata_ready)
             advance_combine_completion();
 
@@ -2476,7 +2511,8 @@ __aicore__ inline void aiv1_epilogue_comm(__gm__ uint8_t* buffer, __gm__ rmsnorm
         if constexpr (kLowLatency) {
             const bool progressed = (pull.pool_block_idx != prev_pull_blk) or (pull.m_idx_in_block != prev_pull_m) or
                 (epi.num_completed_gemms != prev_epi_done) or (epi.m_idx_in_block != prev_epi_m) or
-                (push.pool_block_idx != prev_push_blk) or (push.m_idx_in_block != prev_push_m);
+                (push.pool_block_idx != prev_push_blk) or (push.m_idx_in_block != prev_push_m) or
+                (kSendReadyHalf and push.sent_parts != prev_sent_parts);
             if (not progressed) {
                 if (kSentinel and epi.phase == sched::BlockPhase::kSharedLinear2 and
                     asc_load_dev(num_issued_gemms_ptr) > epi.num_completed_gemms) {

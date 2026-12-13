@@ -51,6 +51,15 @@ class Raw:
 
 
 class TimerTests(unittest.TestCase):
+    def test_early_half_submit_is_distinct_from_a_completed_row(self):
+        raw = Raw()
+        raw.event(2, 'AIV_COMBINE_BLOCK', 1400, 1450, tile=4, n=1, phase=2)
+        raw.event(5, 'AIV_COMBINE_BLOCK', 1510, 1570, tile=4, phase=1)
+        _, events = timer._decode(raw, 0)
+        sends = [event for event in events if event[3] in ('AIV_COMBINE_HALF_SUBMIT', 'AIV_COMBINE_BLOCK')]
+        self.assertEqual([(e[3], e[9]['m_block'], e[9]['pass_id']) for e in sends],
+                         [('AIV_COMBINE_HALF_SUBMIT', 4, 2), ('AIV_COMBINE_BLOCK', 4, 1)])
+
     def test_timer_off_measurement_requires_correct_mode_and_common_clock(self):
         import shutil
         from types import SimpleNamespace

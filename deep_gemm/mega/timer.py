@@ -62,7 +62,7 @@ CYCLES_PER_US = 1000  # asc_get_system_cycle uses the 1 GHz system counter.
 LANES = ('AIC', 'AIV0', 'AIV1')
 TRACKS = ('AIC_0', 'AIV_0', 'AIV_1_Dispatch', 'AIV_1_SwiGLU', 'AIV_1_Combine')
 WORK_TRACK = dict(zip(WORK_FAMILIES, (2, 3, 3, 4)))
-WORK_TRACK.update(AIV_COMBINE_URMA_SEND=4, AIV_COMBINE_CQE_WAIT=5)
+WORK_TRACK.update(AIV_COMBINE_URMA_SEND=4, AIV_COMBINE_CQE_WAIT=5, AIV_COMBINE_HALF_SUBMIT=4)
 AIV0_ONLY = {'AIV_METADATA', 'AIV_GMM1_PROLOGUE_ISSUE', 'AIV_GMM2_PROLOGUE_ISSUE'}
 AIV_BOTH = {'AIV_REDUCE_ISSUE', 'AIV_FINAL_CROSS_RANK_WAIT', 'AIV_OUTPUT_SYNC', 'AIV_FINAL_REDUCE_POLL'}
 ENVELOPES = {'KERNEL_TIMING', 'AIV1_SCHED_POLL', 'AIV_FINAL_REDUCE_POLL'}
@@ -107,6 +107,8 @@ def _work_tag(raw, core, family, index, base, protocol, lane_idx):
         args['n_block'] = n
     else:
         args['pass_id'] = phase
+        if family == 'AIV_COMBINE_BLOCK' and n == 1 and phase in (1, 2):
+            args['early_half'] = True
         if family == 'AIV_DISPATCH_BLOCK':
             args['dispatch_pairs'] = pairs
         elif protocol in (8, 9):
@@ -163,6 +165,8 @@ def _decode(raw, rank):
             args = {}
             if family in WORK_FAMILIES:
                 args = _work_tag(raw, core, family, index, count_end + N_CORE_COUNT * TAGS_PER_CORE, protocol, lane_idx)
+                if args.get('early_half'):
+                    family = 'AIV_COMBINE_HALF_SUBMIT'
                 if family != 'AIV_SHARED_SWIGLU_TILE':
                     tile = args['m_block']
                 if family == 'AIV_DISPATCH_BLOCK':
