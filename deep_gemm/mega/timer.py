@@ -62,7 +62,7 @@ CYCLES_PER_US = 1000  # asc_get_system_cycle uses the 1 GHz system counter.
 LANES = ('AIC', 'AIV0', 'AIV1')
 TRACKS = ('AIC_0', 'AIV_0', 'AIV_1_Dispatch', 'AIV_1_SwiGLU', 'AIV_1_Combine')
 WORK_TRACK = dict(zip(WORK_FAMILIES, (2, 3, 3, 4)))
-WORK_TRACK.update(AIV_COMBINE_URMA_SEND=4, AIV_COMBINE_CQE_WAIT=5)
+WORK_TRACK.update(AIV_COMBINE_URMA_SEND=4, AIV_COMBINE_CQE_WAIT=5, AIV_COMBINE_MTE_PREFETCH=4)
 AIV0_ONLY = {'AIV_METADATA', 'AIV_GMM1_PROLOGUE_ISSUE', 'AIV_GMM2_PROLOGUE_ISSUE'}
 AIV_BOTH = {'AIV_REDUCE_ISSUE', 'AIV_FINAL_CROSS_RANK_WAIT', 'AIV_OUTPUT_SYNC', 'AIV_FINAL_REDUCE_POLL'}
 ENVELOPES = {'KERNEL_TIMING', 'AIV1_SCHED_POLL', 'AIV_FINAL_REDUCE_POLL'}
@@ -145,6 +145,8 @@ def _decode(raw, rank):
                 raise ValueError(f'rank {rank} lane {lane}: invalid {family}[{index}] range {start}, {end}')
             if protocol in (9, 11) and lane_idx == 2 and family == 'AIV_GMM1_PROLOGUE_ISSUE':
                 family = 'AIV_SHARED_INPUT_EXPAND'
+            if protocol == 11 and lane_idx == 2 and family == 'AIV_GMM2_PROLOGUE_ISSUE':
+                family = 'AIV_COMBINE_MTE_PREFETCH'
             if protocol in (9, 11) and family in ('AIV_SWIGLU_TILE', 'AIV_SHARED_SWIGLU_TILE'):
                 allowed = (1, 2)
             elif family.startswith('AIC_'):

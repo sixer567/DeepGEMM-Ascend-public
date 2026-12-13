@@ -2176,6 +2176,10 @@ __aicore__ inline void aiv1_epilogue_comm(__gm__ uint8_t* buffer, __gm__ rmsnorm
     };
     CombinePushState push{.expert = {.rank_idx = rank_idx}, .m_idx_in_block = core_idx};
 
+    constexpr bool kReadAheadPush = !DEEP_GEMM_COMBINE_URMA and !DEEP_GEMM_NATIVE_A4 and
+        not kRMSNorm and num_push_stages >= 2 and kLowLatency and
+        kConfig.num_ranks == 64 and kConfig.num_max_tokens_per_rank <= 128 and
+        kConfig.pod_union_sync == layout::PodUnionSync::kOff;
     constexpr bool kTracePushRows = kTimer and !DEEP_GEMM_COMBINE_URMA and kLowLatency and
         kConfig.num_ranks == 64 and kConfig.num_max_tokens_per_rank <= 128 and
         kConfig.pod_union_sync == layout::PodUnionSync::kOff;
@@ -2245,11 +2249,14 @@ __aicore__ inline void aiv1_epilogue_comm(__gm__ uint8_t* buffer, __gm__ rmsnorm
             if constexpr (kTimer and not kTracePushRows)
                 if (combine_rows++ == 0)
                     combine_start = asc_get_system_cycle();
-            // Load a BF16 output row
-            asc_lock(PIPE_MTE2, stage_idx);
-            copy_gm_to_ub(ub_push_token[stage_idx], src,
-                          kConfig.hidden * sizeof(bfloat16_t), asc_load_l2_cache_mode::NOTALLOC_DROP);
-            asc_unlock(PIPE_MTE2, stage_idx);
+            // In the native schedule the first owned row is core_idx. Each later
+            // row in the same ready block was staged by the preceding send.
+            if (not kReadAheadPush or m_idx_in_block == core_idx) {
+                asc_lock(PIPE_MTE2, stage_idx);
+                copy_gm_to_ub(ub_push_token[stage_idx], src,
+                              kConfig.hidden * sizeof(bfloat16_t), asc_load_l2_cache_mode::NOTALLOC_DROP);
+                asc_unlock(PIPE_MTE2, stage_idx);
+            }
 
             const auto dst = layout::SymBuffer::map(
                 kWorkspace.combine_input.get_ptr(buffer, active_bank_elems + static_cast<uint64_t>(combine_m_idx) * kConfig.hidden),
@@ -2262,6 +2269,16 @@ __aicore__ inline void aiv1_epilogue_comm(__gm__ uint8_t* buffer, __gm__ rmsnorm
             asc_unlock(PIPE_MTE3, stage_idx);
             if constexpr (kTracePushRows)
                 timer.complete(AIV_COMBINE_BLOCK, combine_start, pool_block_idx, 1);
+            if constexpr (kReadAheadPush) {
+                if (push.m_idx_in_block < push.valid_m) {
+                    TimerScope<kTimer> trace(timer, AIV_COMBINE_MTE_PREFETCH);
+                    const auto next_src = src_block + push.m_idx_in_block * kConfig.hidden;
+                    asc_lock(PIPE_MTE2, push.stage_idx);
+                    copy_gm_to_ub(ub_push_token[push.stage_idx], next_src,
+                                  kConfig.hidden * sizeof(bfloat16_t), asc_load_l2_cache_mode::NOTALLOC_DROP);
+                    asc_unlock(PIPE_MTE2, push.stage_idx);
+                }
+            }
         }
 
         if (push.m_idx_in_block >= push.valid_m) {

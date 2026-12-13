@@ -40,6 +40,7 @@ enum DynamicTimingType {
 };
 // Reuse an AIV0-only event slot on AIV1, keeping the v8 timestamp layout.
 constexpr auto AIV_SHARED_INPUT_EXPAND = AIV_GMM1_PROLOGUE_ISSUE;
+constexpr auto AIV_COMBINE_MTE_PREFETCH = AIV_GMM2_PROLOGUE_ISSUE;
 // Per-lane, per-family capacity for tile/stage/row/chunk events. Keep actual
 // counts on overflow so the host rejects partial traces (e.g. skewed routing).
 constexpr int MAX_DYNAMIC_ITER = 8192;
