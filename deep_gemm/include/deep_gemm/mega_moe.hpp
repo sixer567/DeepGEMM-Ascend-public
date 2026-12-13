@@ -2218,7 +2218,13 @@ __aicore__ inline void aiv1_epilogue_comm(__gm__ uint8_t* buffer, __gm__ rmsnorm
         for (uint32_t step_idx = 0; step_idx < (kLowLatency ? 1u : kNumCommRowsPerStep) and push.m_idx_in_block < push.valid_m; ++ step_idx) {
             if constexpr (kTracePushRows)
                 combine_start = asc_get_system_cycle();
-            const uint32_t m_idx_in_block = push.m_idx_in_block;
+            uint32_t m_idx_in_block = push.m_idx_in_block;
+            if constexpr (kAlignedCombine and not DEEP_GEMM_COMBINE_URMA and
+                          kConfig.pod_union_sync == layout::PodUnionSync::kOff and kNumAICores == 32) {
+                // Spread the four row groups across destinations as ranks enter each ready block.
+                if (num_tokens == 128 and push.valid_m == 4 * kNumAICores)
+                    m_idx_in_block ^= (rank_idx & 3u) * kNumAICores;
+            }
             push.m_idx_in_block += kNumAICores;
             const uint32_t stage_idx = push.stage_idx;
             if (++ push.stage_idx == num_push_stages)
