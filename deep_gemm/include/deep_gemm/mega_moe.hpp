@@ -2215,7 +2215,14 @@ __aicore__ inline void aiv1_epilogue_comm(__gm__ uint8_t* buffer, __gm__ rmsnorm
         const auto src_metadata_base = kWorkspace.routed.src_metadata.get_ptr(buffer, static_cast<uint64_t>(pool_block_idx) * BLOCK_M);
         const auto src_block = routed_output + kConfig.get_ring_m_idx(pool_block_idx) * kConfig.hidden;
 
-        for (uint32_t step_idx = 0; step_idx < (kLowLatency ? 1u : kNumCommRowsPerStep) and push.m_idx_in_block < push.valid_m; ++ step_idx) {
+        uint32_t rows_per_step = kLowLatency ? 1u : kNumCommRowsPerStep;
+        if constexpr (kLowLatency and !DEEP_GEMM_COMBINE_URMA and kConfig.num_ranks == 64 and
+                      kConfig.pod_union_sync == layout::PodUnionSync::kOff and kConfig.hidden * sizeof(bfloat16_t) % 512 == 0) {
+            // The final ready block has no later routed GMM2 credits to service.
+            if ((num_tokens == 64 or num_tokens == 128) and pool_block_idx + 1 == num_routed_m_blocks)
+                rows_per_step = 4;
+        }
+        for (uint32_t step_idx = 0; step_idx < rows_per_step and push.m_idx_in_block < push.valid_m; ++ step_idx) {
             if constexpr (kTracePushRows)
                 combine_start = asc_get_system_cycle();
             const uint32_t m_idx_in_block = push.m_idx_in_block;
