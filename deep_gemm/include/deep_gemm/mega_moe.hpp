@@ -927,7 +927,7 @@ __aicore__ inline void quantize_half(__gm__ uint8_t* buffer, uint32_t task_idx, 
                                      float activation_clamp, PipelineTimer<kTimer>& timer) {
 #else
 // AIV0: FP4 weights -> FP8 NZ -> L1B
-template <const auto& kWorkspace, bool kLowLatency, bool kRMSNorm, bool kInterleaveNZ, typename rmsnorm_type, bool kTimer>
+template <const auto& kWorkspace, bool kLowLatency, bool kRMSNorm, bool kInterleaveNZ, uint32_t kLinear1LookaheadBlocks, typename rmsnorm_type, bool kTimer>
 __aicore__ inline void aiv0_weight_pipeline(__gm__ uint8_t* buffer, __gm__ rmsnorm_type* output,
                                             uint32_t num_tokens, uint32_t rank_idx, uint64_t active_bank,
                                             CombineReduceState<kWorkspace>& reduce,
@@ -1080,7 +1080,8 @@ __aicore__ inline void aiv0_linear1_epilogue(__gm__ uint8_t* buffer, uint32_t nu
         if (phase == sched::BlockPhase::kDone)
 #else
         sched::BlockPhase block_phase;
-        const auto task_idx = sched::take_linear_task<kWorkspace, kLowLatency>(num_tokens, num_routed_m_blocks, schedule, core_idx, block_phase, true, phase0_blocks, buffer);
+        const auto task_idx = sched::take_linear_task<kWorkspace, kLowLatency, kLinear1LookaheadBlocks>(
+            num_tokens, num_routed_m_blocks, schedule, core_idx, block_phase, true, phase0_blocks, buffer);
         if (block_phase == sched::BlockPhase::kDone)
 #endif
             break;
@@ -1174,7 +1175,7 @@ __aicore__ inline void aiv0_linear1_epilogue(__gm__ uint8_t* buffer, uint32_t nu
 }
 
 // AIC: shared and routed GEMMs
-template <const auto& kWorkspace, bool kLowLatency, bool kTimer>
+template <const auto& kWorkspace, bool kLowLatency, uint32_t kLinear1LookaheadBlocks, bool kTimer>
 __aicore__ inline void aic_gemm_pipeline(__gm__ uint8_t* buffer, uint32_t num_tokens, uint32_t rank_idx,
                                          const layout::Weights& weights, uint32_t core_idx, PipelineTimer<kTimer>& timer) {
     constexpr auto& kConfig = kWorkspace.config;
@@ -1221,7 +1222,7 @@ __aicore__ inline void aic_gemm_pipeline(__gm__ uint8_t* buffer, uint32_t num_to
 
     while (true) {
         sched::BlockPhase block_phase;
-        const auto task_idx = sched::take_linear_task<kWorkspace, kLowLatency>(
+        const auto task_idx = sched::take_linear_task<kWorkspace, kLowLatency, kLinear1LookaheadBlocks>(
             num_tokens, num_routed_m_blocks, schedule, core_idx, block_phase, metadata_ready, phase0_blocks, buffer);
         if (block_phase == sched::BlockPhase::kDone)
             break;
@@ -1575,7 +1576,7 @@ constexpr uint32_t kCombineWqeRows = 64;
 #endif
 
 // AIV1: epilogue, dispatch, and combine
-template <const auto& kWorkspace, bool kLowLatency, bool kRMSNorm, typename rmsnorm_type, bool kTimer>
+template <const auto& kWorkspace, bool kLowLatency, bool kRMSNorm, uint32_t kLinear1LookaheadBlocks, typename rmsnorm_type, bool kTimer>
 __aicore__ inline void aiv1_epilogue_comm(__gm__ uint8_t* buffer, __gm__ rmsnorm_type* output,
                                           uint32_t num_tokens, uint32_t rank_idx,
                                           uint64_t current_epoch, uint32_t prev_tokens,
@@ -2024,7 +2025,7 @@ __aicore__ inline void aiv1_epilogue_comm(__gm__ uint8_t* buffer, __gm__ rmsnorm
     // Process Linear1 rows or wait for Linear2 stores
     const auto advance_epilogue = [&](bool routed_push_submitted) __aicore__ -> void {
         if (epi.phase == sched::BlockPhase::kNone)
-            epi.task_idx = sched::take_linear_task<kWorkspace, kLowLatency>(
+            epi.task_idx = sched::take_linear_task<kWorkspace, kLowLatency, kLinear1LookaheadBlocks>(
                 num_tokens, num_routed_m_blocks, epi.schedule, core_idx, epi.phase, metadata_ready, phase0_blocks, buffer);
 
         // A longer shared phase finishes before consuming routed metadata.
@@ -2606,6 +2607,9 @@ __global__ __mix__(1, 2) void mega_moe_impl(__gm__ rmsnorm_type* output, __gm__ 
         kNumMaxProgressBlocks, {kReserveTopk, kReserveTokens, kReserveHidden}};
     constexpr auto& kConfig = kWorkspace.config;
     static_assert(kWorkspace.num_max_progress_blocks >= kConfig.get_num_max_progress_blocks());
+    // Issue the next routed Linear2 wave sooner so its output rows can enter the MTE send ring.
+    constexpr uint32_t kLinear1LookaheadBlocks = !DEEP_GEMM_COMBINE_URMA and !DEEP_GEMM_NATIVE_A4 and
+        kLowLatency and not kRMSNorm and kNumRanks == 64 and kNumMaxTokensPerRank <= 128 and kPodUnionSync == 0 ? 1 : 2;
     static_assert(kPodUnionSync == 0 or (kPodUnionSync >= 2 and kPodUnionSync <= 5));
     static_assert(!(kConfig.pod_union_phases or kConfig.pod_union_fixed_m) or (kLowLatency and layout::supports_pod_union(kNumRanks)));
 
@@ -2633,7 +2637,7 @@ __global__ __mix__(1, 2) void mega_moe_impl(__gm__ rmsnorm_type* output, __gm__ 
     if ASCEND_IS_AIC {
         PipelineTimer<kTimer> timer(timer_data, 3 * core_idx);
         timer.start(KERNEL_TIMING_IDX);
-        aic_gemm_pipeline<kWorkspace, kLowLatency>(buffer, num_tokens, rank_idx, weights, core_idx, timer);
+        aic_gemm_pipeline<kWorkspace, kLowLatency, kLinear1LookaheadBlocks>(buffer, num_tokens, rank_idx, weights, core_idx, timer);
         timer.end(KERNEL_TIMING_IDX);
         timer.flush();
         return;
@@ -2713,7 +2717,7 @@ __global__ __mix__(1, 2) void mega_moe_impl(__gm__ rmsnorm_type* output, __gm__ 
         uint32_t phase0_blocks = 0;
         if constexpr (kConfig.pod_union_phases)
             phase0_blocks = asc_load_dev(kWorkspace.pod_phase0_blocks.get_ptr(buffer));
-        aiv0_weight_pipeline<kWorkspace, kLowLatency, kRMSNorm, kInterleaveNZ>(
+        aiv0_weight_pipeline<kWorkspace, kLowLatency, kRMSNorm, kInterleaveNZ, kLinear1LookaheadBlocks>(
             buffer, output, num_tokens, rank_idx, active_bank, reduce, num_routed_m_blocks, phase0_blocks, weights, core_idx, rms_weight, rms_eps, timer);
 #endif
         if constexpr (kLowLatency and not kSentinel) {
@@ -2726,7 +2730,7 @@ __global__ __mix__(1, 2) void mega_moe_impl(__gm__ rmsnorm_type* output, __gm__ 
             asc_sync_inter_wait(PIPE_V, kCombinePushRetiredID);
     } else {
         // AIV1: epilogue, communication, and early reduction
-        aiv1_epilogue_comm<kWorkspace, kLowLatency, kRMSNorm>(buffer, output, num_tokens, rank_idx, current_epoch, prev_tokens, reduce, activation_clamp, core_idx, sym_buffer, rms_weight, rms_eps, timer
+        aiv1_epilogue_comm<kWorkspace, kLowLatency, kRMSNorm, kLinear1LookaheadBlocks>(buffer, output, num_tokens, rank_idx, current_epoch, prev_tokens, reduce, activation_clamp, core_idx, sym_buffer, rms_weight, rms_eps, timer
 #if DEEP_GEMM_COMBINE_URMA
                                                            , urma_channels, urma_rows
 #endif
