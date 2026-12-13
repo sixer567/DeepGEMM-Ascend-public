@@ -347,7 +347,7 @@ __aicore__ inline bool advance_combine_reduce(__gm__ uint8_t* buffer, __gm__ rms
                 refill_one();
 
             // Continuous 3-stage ring pipeline (MTE2 || V || MTE3) with per-stage V->S checks and zero batch-drain bubbles.
-#if DEEP_GEMM_COMBINE_URMA && !DEEP_GEMM_LAST_BLOCK_MTE_PERCENT
+#if DEEP_GEMM_COMBINE_URMA
             constexpr bool kCheck512BOnly = (kRowBytes % 512 == 0);
 #else
             constexpr bool kCheck512BOnly = false;
@@ -779,7 +779,7 @@ __aicore__ __forceinline__ void combine_reduce(__gm__ uint8_t* buffer, __gm__ rm
                 wait<PIPE_V, PIPE_MTE3>(kSentinelFillDone);
                 const auto inactive_combine_input = kWorkspace.combine_input.get_ptr(buffer, (active_bank ^ 1ull) * kWorkspace.combine_bank_elems);
                 constexpr uint32_t kResetRowBytes = kWorkspace.combine_geometry.hidden * sizeof(bfloat16_t);
-#if DEEP_GEMM_COMBINE_URMA && !DEEP_GEMM_LAST_BLOCK_MTE_PERCENT
+#if DEEP_GEMM_COMBINE_URMA
                 constexpr uint32_t kSentinelChunkBytes = (not kRMSNorm and kResetRowBytes % 512 == 0) ? 512u : static_cast<uint32_t>(sizeof(vector_uint32_t));
                 constexpr uint32_t kSentinelWriteBytes = (not kRMSNorm and kResetRowBytes % 512 == 0) ? kDataBlockBytes : static_cast<uint32_t>(sizeof(vector_uint32_t));
 #else
