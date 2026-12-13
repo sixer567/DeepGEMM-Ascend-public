@@ -2220,10 +2220,10 @@ __aicore__ inline void aiv1_epilogue_comm(__gm__ uint8_t* buffer, __gm__ rmsnorm
             if constexpr (kTimer)
                 if (combine_rows++ == 0)
                     combine_start = asc_get_system_cycle();
-            // Load a BF16 output row
+            const uint32_t mte_bytes = mte_channels * sizeof(bfloat16_t);
             asc_lock(PIPE_MTE2, stage_idx);
-            copy_gm_to_ub(ub_push_token[stage_idx], src,
-                          mte_channels * sizeof(bfloat16_t), asc_load_l2_cache_mode::NOTALLOC_DROP);
+            copy_gm_to_ub(ub_push_token[stage_idx], src, 1, mte_bytes, mte_bytes, mte_bytes,
+                          asc_load_l2_cache_mode::NOTALLOC_DROP);
             asc_unlock(PIPE_MTE2, stage_idx);
 
             const auto dst = layout::SymBuffer::map(
@@ -2232,8 +2232,8 @@ __aicore__ inline void aiv1_epilogue_comm(__gm__ uint8_t* buffer, __gm__ rmsnorm
 
             // Push the BF16 row to its source rank through the mapped UBMEM address
             asc_lock(PIPE_MTE3, stage_idx);
-            copy_ub_to_gm(dst, ub_push_token[stage_idx].ptr(), 1, mte_channels,
-                          mte_channels * sizeof(bfloat16_t), asc_store_l2_cache_mode::NOTALLOC_CLEAN);
+            copy_ub_to_gm(dst, ub_push_token[stage_idx].ptr(), 1, mte_channels, mte_bytes,
+                          asc_store_l2_cache_mode::NOTALLOC_CLEAN);
             asc_unlock(PIPE_MTE3, stage_idx);
         }
 
