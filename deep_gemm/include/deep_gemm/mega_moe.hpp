@@ -2406,6 +2406,9 @@ __aicore__ inline void aiv1_epilogue_comm(__gm__ uint8_t* buffer, __gm__ rmsnorm
             v4_begin = v4_end;
         }
     };
+    constexpr bool kSendBeforeEpilogue = !DEEP_GEMM_COMBINE_URMA and !DEEP_GEMM_NATIVE_A4 and
+        kSentinel and not kRMSNorm and kConfig.num_ranks == 64 and kConfig.num_max_tokens_per_rank <= 128 and
+        kConfig.pod_union_sync == layout::PodUnionSync::kOff;
     bool early_reduce_released = false;
     comm::wait_until([&]() __aicore__ {
         const uint32_t prev_pull_blk = pull.pool_block_idx, prev_pull_m = pull.m_idx_in_block;
@@ -2414,6 +2417,11 @@ __aicore__ inline void aiv1_epilogue_comm(__gm__ uint8_t* buffer, __gm__ rmsnorm
         if (not kLowLatency and metadata_ready)
             advance_combine_completion();
 
+        if constexpr (kSendBeforeEpilogue) {
+            // Offer one ready row to MTE before this turn can block on FIX. Service credits every turn.
+            if (metadata_ready)
+                advance_combine_push();
+        }
         advance_epilogue(not kLowLatency);
 
         if constexpr (kConfig.pod_union_phases) {
@@ -2460,9 +2468,11 @@ __aicore__ inline void aiv1_epilogue_comm(__gm__ uint8_t* buffer, __gm__ rmsnorm
             (not kConfig.pod_union_phases and not kConfig.pod_union_fixed_m and not metadata_ready and kLowLatency and pull.pool_block_idx < num_first_wave_blocks))
             advance_dispatch_pull();
         // D1 的最后一笔 pull 提交后立刻冻结 C1，先排空再进入 D2。
-        if (metadata_ready and push.pool_block_idx < push_limit and
-            (not lag_enabled or lag_phase != layout::PodLagPhase::kD1 or pull.pool_block_idx < lag_split))
-            advance_combine_push();
+        if constexpr (not kSendBeforeEpilogue) {
+            if (metadata_ready and push.pool_block_idx < push_limit and
+                (not lag_enabled or lag_phase != layout::PodLagPhase::kD1 or pull.pool_block_idx < lag_split))
+                advance_combine_push();
+        }
         // Return epilogue credits and submit sends before spending the remaining turn on reduction
         if (not kLowLatency and pull_finished and epi.m_idx_in_block == 0)
             advance_combine_reduce<kWorkspace, false, kRMSNorm>(buffer, output, num_tokens, active_bank, reduce, ub_reduce_inputs, rms_eps, timer, rms_weight, 2);
