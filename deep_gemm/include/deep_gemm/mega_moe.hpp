@@ -2,6 +2,9 @@
 #ifndef DEEP_GEMM_NATIVE_A4
 #define DEEP_GEMM_NATIVE_A4 0
 #endif
+#ifndef DEEP_GEMM_LAST_BLOCK_MTE_PERCENT
+#define DEEP_GEMM_LAST_BLOCK_MTE_PERCENT 0
+#endif
 
 #include <deep_gemm/ascend.hpp>
 #include <deep_gemm/comm/mega_moe.hpp>
@@ -344,7 +347,7 @@ __aicore__ inline bool advance_combine_reduce(__gm__ uint8_t* buffer, __gm__ rms
                 refill_one();
 
             // Continuous 3-stage ring pipeline (MTE2 || V || MTE3) with per-stage V->S checks and zero batch-drain bubbles.
-#if DEEP_GEMM_COMBINE_URMA
+#if DEEP_GEMM_COMBINE_URMA && !DEEP_GEMM_LAST_BLOCK_MTE_PERCENT
             constexpr bool kCheck512BOnly = (kRowBytes % 512 == 0);
 #else
             constexpr bool kCheck512BOnly = false;
@@ -776,7 +779,7 @@ __aicore__ __forceinline__ void combine_reduce(__gm__ uint8_t* buffer, __gm__ rm
                 wait<PIPE_V, PIPE_MTE3>(kSentinelFillDone);
                 const auto inactive_combine_input = kWorkspace.combine_input.get_ptr(buffer, (active_bank ^ 1ull) * kWorkspace.combine_bank_elems);
                 constexpr uint32_t kResetRowBytes = kWorkspace.combine_geometry.hidden * sizeof(bfloat16_t);
-#if DEEP_GEMM_COMBINE_URMA
+#if DEEP_GEMM_COMBINE_URMA && !DEEP_GEMM_LAST_BLOCK_MTE_PERCENT
                 constexpr uint32_t kSentinelChunkBytes = (not kRMSNorm and kResetRowBytes % 512 == 0) ? 512u : static_cast<uint32_t>(sizeof(vector_uint32_t));
                 constexpr uint32_t kSentinelWriteBytes = (not kRMSNorm and kResetRowBytes % 512 == 0) ? kDataBlockBytes : static_cast<uint32_t>(sizeof(vector_uint32_t));
 #else
@@ -2178,7 +2181,11 @@ __aicore__ inline void aiv1_epilogue_comm(__gm__ uint8_t* buffer, __gm__ rmsnorm
             const auto src = src_block + m_idx_in_block * kConfig.hidden;
             const uint32_t dst_rank_idx = combine_metadata >> 24;
 #if DEEP_GEMM_COMBINE_URMA
-            if (jetty.has_peer(dst_rank_idx)) {
+            // Keep V0 placement until the last routed pool block. Split eligible peers by rank parity.
+            const bool tail_mte = DEEP_GEMM_LAST_BLOCK_MTE_PERCENT != 0 and (num_tokens == 64 or num_tokens == 128) and
+                pool_block_idx + 1 == num_routed_m_blocks and
+                (DEEP_GEMM_LAST_BLOCK_MTE_PERCENT == 100 or ((rank_idx ^ dst_rank_idx) & 1u) == 0);
+            if (jetty.has_peer(dst_rank_idx) and not tail_mte) {
                 if (jetty.num_written_wqes == 0) {
                     if (jetty_state->head - jetty_state->start_head + batch_rows + 4 >= jetty_state->sq_depth or
                         jetty_state->completions - jetty_state->completed + 1 >= jetty_state->cq_depth) {
