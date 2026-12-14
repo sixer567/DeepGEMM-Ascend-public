@@ -163,6 +163,45 @@ class TimerTests(unittest.TestCase):
         first = next(e for e in trace['traceEvents'] if e['ph'] in ('X', 'i'))
         self.assertEqual((first['ts'], first['args']['duration_us']), (.2, 5.))
 
+    def test_packet_probe_cross_group_fill_and_clock(self):
+        from types import SimpleNamespace
+        runner_path = Path(__file__).resolve().parents[1] / 'scripts/run_megamoe_ep64.py'
+        spec = importlib.util.spec_from_file_location('probe_runner', runner_path)
+        runner = importlib.util.module_from_spec(spec)
+        spec.loader.exec_module(runner)
+        args = SimpleNamespace(hosts=range(4), num_processes=1, num_tokens=[256], probe_db_bytes=1, measure_timer=False)
+        with TemporaryDirectory() as directory:
+            output = Path(directory)
+            paths, traces = [], []
+            for rank in args.hosts:
+                path = output / f'node{rank:02d}/case001_bs256_shared1/rank{rank:04d}_packets.json'
+                path.parent.mkdir(parents=True)
+                paths.append(path)
+                traces.append(dict(rank=rank, experts=1, chunks=8, chunk_rows=16, block_m=128,
+                                   clock=dict(reference_cycle=1000, offset_cycles=rank, error_bound_cycles=2),
+                                   counts=[0] * 4, tx={}, rx={}, expected={}, received={}))
+            # At rank 0: 32 local + 128 cross-half + 96 same-half remote.
+            traces[0]['counts'][0] = 32
+            for src, rows in ((2, 128), (1, 96)):
+                traces[src]['counts'][0] = rows
+                traces[src]['expected'][0] = traces[0]['received'][src] = 'hash'
+                for i in range(rows // 16):
+                    traces[src]['tx'][i] = [16, 0, 1010, 1020, 1030, 84992, i, 1011]
+                    end = 1100 + i if src == 2 else 1200 + i
+                    traces[0]['rx'][src * 8 + i] = [16, 1, 1000, 1080, end, 1050, end - 1, 2]
+            for path, data in zip(paths, traces):
+                path.write_text(json.dumps(data))
+            runner.verify(args, output)
+            with (output / 'bs256_blocks.csv').open() as stream:
+                self.assertEqual([(r['rows'], r['remote_complete']) for r in csv.DictReader(stream)],
+                                 [('128', '105'), ('128', '205')])
+            with (output / 'bs256_packets.csv').open() as stream:
+                self.assertEqual(next(csv.DictReader(stream))['elapsed'], '68')
+            traces[0]['received'][2] = 'corrupt'
+            paths[0].write_text(json.dumps(traces[0]))
+            with self.assertRaisesRegex(ValueError, 'packet data mismatch'):
+                runner.verify(args, output)
+
     def test_runner_accepts_trace_with_clock_alignment(self):
         from types import SimpleNamespace
         runner_path = Path(__file__).resolve().parents[1] / 'scripts/run_megamoe_ep64.py'

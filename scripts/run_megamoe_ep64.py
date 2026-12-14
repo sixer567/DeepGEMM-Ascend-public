@@ -119,6 +119,8 @@ def launch(args, output, code):
                 test += ['--combine-policy', args.combine_policy]
             if os.environ.get('MEGAMOE_EP64_RESTRICTED_SSH') != '1':
                 test += ['--clock-align', str(args.clock_align), '--clock-align-lead-us', str(args.clock_align_lead_us)]
+            if args.probe_db_bytes is not None:
+                test += ['--probe-db-bytes', str(args.probe_db_bytes)]
             if args.measure_timer:
                 test.append('--measure-timer')
             if args.timer or args.measure_timer:
@@ -193,7 +195,79 @@ def summarize_rank_samples(samples):
                 all_rank_duration_us=distribution([x for row in samples for x in row]))
 
 
+def verify_packets(args, output):
+    world, local = len(args.hosts) * args.num_processes, args.num_processes
+    half = world // 2
+    for case, bs in enumerate(args.num_tokens, 1):
+        paths = [output / f'node{r // local:02d}' / f'case{case:03d}_bs{bs}_shared1' for r in range(world)]
+        traces = [json.loads((path / f'rank{r:04d}_packets.json').read_text()) for r, path in enumerate(paths)]
+        if args.measure_timer:
+            samples = {}
+            for mode in (0, 1):
+                ranks = []
+                for rank, path in enumerate(paths):
+                    with (path / f'rank{rank:04d}_probe{mode}.csv').open(newline='') as stream:
+                        durations = [float(row['duration_us']) for row in csv.DictReader(stream)]
+                    if len(durations) != 30:
+                        raise ValueError(f'Incomplete PMU samples for {rank=} {mode=}')
+                    ranks.append(durations)
+                samples[mode] = summarize_rank_samples(ranks)
+            (output / f'bs{bs}_probe_pmu.json').write_text(json.dumps(samples, indent=2))
+        cols = ('src dst expert chunk rows bytes tx_core rx_core batch pack_begin pack_issue batch_pack_observed db '
+                'first_poll tail last_miss check_begin complete polls elapsed clock_error').split()
+        with (output / f'bs{bs}_packets.csv').open('w', newline='') as pf, (output / f'bs{bs}_blocks.csv').open('w', newline='') as bf:
+            packets, blocks = csv.writer(pf), csv.writer(bf)
+            packets.writerow(cols)
+            blocks.writerow(['dst', 'pool_block', 'expert', 'm_block', 'rows', 'remote_complete'])
+            seen = 0
+            for dst, recv in enumerate(traces):
+                experts, chunks, size = recv['experts'], recv['chunks'], recv['chunk_rows']
+                m = recv['block_m']
+                clock = recv['clock']
+                ref = clock['reference_cycle']
+                # Fill the same expert continuously, including across both host-group boundaries.
+                sources = sorted(range(world), key=lambda s: (0 if s // local == dst // local else
+                                  1 if s // half != dst // half else 2, (dst - s) % half))
+                pool = 0
+                for expert in range(experts):
+                    cursor, times = 0, {}
+                    for src in sources:
+                        send = traces[src]
+                        target, origin = dst * experts + expert, src * experts + expert
+                        rows = send['counts'][target]
+                        if src // local != dst // local and rows:
+                            if send['expected'][str(target)] != recv['received'][str(origin)]:
+                                raise ValueError(f'packet data mismatch {src=} {dst=} {expert=}')
+                            tx_clock = send['clock']
+                            if tx_clock['reference_cycle'] != ref:
+                                raise ValueError('mismatched clock reference')
+                            for chunk, row in enumerate(range(0, rows, size)):
+                                n, tc, start, packed, db, length, batch, issue = send['tx'][str(target * chunks + chunk)]
+                                nr, rc, first, tail, end, miss, begin, polls = recv['rx'][str(origin * chunks + chunk)]
+                                if not (n == nr == min(size, rows - row) and 0 < start <= issue <= packed <= db and
+                                        0 < first <= tail <= end and first <= begin <= end and polls):
+                                    raise ValueError(f'invalid trace {src=} {dst=} {expert=} {chunk=}')
+                                start, issue, packed, db = [t + tx_clock['offset_cycles'] - ref for t in (start, issue, packed, db)]
+                                first, tail, begin, end = [t + clock['offset_cycles'] - ref for t in (first, tail, begin, end)]
+                                packets.writerow([src, dst, expert, chunk, n, length, tc, rc, batch, start, issue, packed, db,
+                                                  first, tail, miss + clock['offset_cycles'] - ref if miss else '',
+                                                  begin, end, polls, end - db,
+                                                  clock['error_bound_cycles'] + tx_clock['error_bound_cycles']])
+                                seen += 1
+                                for block in range((cursor + row) // m, (cursor + row + n - 1) // m + 1):
+                                    times[block] = max(times.get(block, end), end)
+                        cursor += rows
+                    for block, row in enumerate(range(0, cursor, m)):
+                        blocks.writerow([dst, pool, expert, block, min(m, cursor - row), times.get(block, '')])
+                        pool += 1
+            if seen != sum(len(t['tx']) for t in traces) or seen != sum(len(t['rx']) for t in traces):
+                raise ValueError('unpaired packets')
+            print(f'BS={bs} verified {seen} packets, system cycles relative to aligned release')
+
+
 def verify(args, output):
+    if getattr(args, 'probe_db_bytes', None) is not None:
+        return verify_packets(args, output)
     world = len(args.hosts) * args.num_processes
     summary, timings, percentiles = [], [], []
     print(f'EP{world}  LL={args.low_latency}  timer={args.timer}  routing={args.routing}', flush=True)
@@ -303,7 +377,13 @@ def main():
     if deployed:
         parser.set_defaults(hosts=DEPLOYED_HOSTS, python=DEPLOYED_PYTHON, env_file=str(deployed_env), port=47731)
     restricted = os.environ.get('MEGAMOE_EP64_RESTRICTED_SSH') == '1'
+    parser.add_argument('--probe-db-bytes', type=int, help='Dispatch only. 1 per packet, 0 per expert, N hybrid')
     args = parser.parse_args()
+    if args.probe_db_bytes is not None:
+        if (args.probe_db_bytes < 0 or not args.clock_align or args.low_latency != 1
+                or args.combine_policy == 'mte' or len(args.hosts) % 2):
+            parser.error('Use even host count with clock alignment, LL URMA and nonnegative DB bytes')
+        args.timer = 1
     if restricted:
         # 受限 SSH 的 worker 从打包快照读取时钟默认值。
         if args.clock_align != default_clock or args.clock_align_lead_us != 200000 or args.measure_timer or args.low_latency != 1:

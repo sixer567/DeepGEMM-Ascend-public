@@ -26,6 +26,7 @@ struct MegaMoEArgs {
     void* urma_channels = nullptr;
     int32_t* urma_rows = nullptr;
     std::function<void()> before_launch;
+    uint32_t probe_db_bytes = 0;
 };
 
 static void launch_mega_moe(const MegaMoEArgs& args) {
@@ -54,13 +55,14 @@ static void launch_mega_moe(const MegaMoEArgs& args) {
 #include <deep_gemm/mega_moe.hpp>
 
 static void __instantiate() {{
-    auto p = reinterpret_cast<void*>(&deep_gemm::mega_moe::mega_moe_impl<{}, {}, {}, {}, {}, {}, {}, {}, {}, {}, {}, {}, {}, {}, {}, {}, {}, {}, {}>);
+    auto p = reinterpret_cast<void*>(&deep_gemm::mega_moe::mega_moe_impl<{}, {}, {}, {}, {}, {}, {}, {}, {}, {}, {}, {}, {}, {}, {}, {}, {}, {}, {}, {}, {}>);
 }}
 
 )",
         mega_moe::layout::BLOCK_M, mega_moe::layout::BLOCK_N, mega_moe::layout::BLOCK_K,
         args.urma_channels != nullptr ? 1 : 0,
-        args.urma_channels && mega_moe::layout::return_batch_width(args.num_tokens) > 1 ? 1 : 0,
+        args.urma_channels && !workspace.dispatch_storage.probe_local_ranks &&
+            mega_moe::layout::return_batch_width(args.num_tokens) > 1 ? 1 : 0,
         config.num_ranks, config.num_experts, config.num_shared_experts, config.num_max_tokens_per_rank,
         config.num_topk, config.hidden, config.intermediate_hidden,
         is_low_latency, workspace.num_max_progress_blocks,
@@ -68,7 +70,7 @@ static void __instantiate() {{
         args.rms_weight != nullptr, args.timer != nullptr, static_cast<uint32_t>(config.pod_union_sync),
         interleave_nz, workspace.dispatch_urma_write,
         workspace.dispatch_storage.base, workspace.dispatch_storage.capacity,
-        workspace.dispatch_storage.experts, workspace.dispatch_storage.hidden);
+        workspace.dispatch_storage.experts, workspace.dispatch_storage.hidden, workspace.dispatch_storage.probe_local_ranks, args.probe_db_bytes);
     deep_jit::ascend::CompilerOptions options;
     // CANN 9.3 的 Hcomm 设备头在 Bisheng C++20 下与系统 libstdc++ 冲突。
     if (args.urma_channels != nullptr)

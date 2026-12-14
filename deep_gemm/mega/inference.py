@@ -37,7 +37,7 @@ class SymmBuffer:
                  base: 'SymmBuffer | None' = None,
                  *, union_port_ids: Sequence[int] | None = None,
                  union_sync: Literal['v2', 'v3', 'v4', 'v5'] | None = None,
-                 dispatch_urma_write: bool | None = None):
+                 dispatch_urma_write: bool | None = None, probe_local_ranks: int = 0):
         assert mma_type == 'fp8xfp4', 'Ascend MegaMoE currently supports only fp8xfp4'
         assert activation == 'swiglu', 'Ascend MegaMoE currently supports only swiglu'
         self.group = group
@@ -64,6 +64,7 @@ class SymmBuffer:
             if dispatch_urma_write is not None and dispatch_urma_write != base.dispatch_urma_write:
                 raise ValueError('Dispatch mode must match the base buffer')
             dispatch_urma_write = base.dispatch_urma_write
+            probe_local_ranks = base.probe_local_ranks
         elif port_ids is not None and union_sync is None:
             sync_mode = 3
         if port_ids is None and sync_mode:
@@ -76,12 +77,13 @@ class SymmBuffer:
                 raise ValueError('POD Union phases require EP32 or EP64 with distinct consecutive blocks of eight ranks per port')
         self._union_port_ids = port_ids
         self._union_sync_mode = sync_mode
-        self.dispatch_urma_write = bool(dispatch_urma_write)
+        self.probe_local_ranks = probe_local_ranks
+        self.dispatch_urma_write = bool(dispatch_urma_write or probe_local_ranks)
 
         num_bytes, slice_input_buffers = _C.get_symm_buffer_size_for_mega_moe(
             group.size(), num_experts, num_max_tokens_per_rank, num_topk,
             hidden, intermediate_hidden, mma_type, activation, num_shared_experts, sync_mode,
-            self.dispatch_urma_write)
+            self.dispatch_urma_write, probe_local_ranks)
         if base is None:
             rank_idx = group.rank()
             self.handle = _C.SymmBuffer(rank_idx, group.size(),
@@ -225,11 +227,13 @@ def fp8_fp4_mega_moe(y: torch.Tensor,
                      low_latency: bool | None = None,
                      timer: torch.Tensor | None = None,
                      combine_urma: bool = False,
-                     before_launch=None) -> None:
+                     before_launch=None, probe_db_bytes: int = -1) -> None:
     """Combine into BF16/FP32 y, optionally applying FP32 RMSNorm with matching rms_weight.
 
     If `low_latency` is specified, all ranks in the group must pass the same value;
     `low_latency=True` requires `y.size(0) <= 4096` with unique experts per token.
+    The standalone finite-FP8 Dispatch test uses probe_db_bytes >= 0 with a probe buffer.
+    It leaves y untouched and requires the runner to rearm the inbox before aligned release.
     Pass a rank-local buffer from `deep_gemm.mega.timer.allocate_timer(y.device)`
     to record a pipeline trace. Keep it alive until stream completion.
     Experimental EP8/16/32/64 LL calls can select `combine_urma=True` after collectively
@@ -252,5 +256,5 @@ def fp8_fp4_mega_moe(y: torch.Tensor,
         recipe,
         activation, activation_clamp,
         fast_math,
-        rms_weight, rms_eps, low_latency, timer, combine_urma, sym_buffer._union_sync_mode, before_launch
+        rms_weight, rms_eps, low_latency, timer, combine_urma, sym_buffer._union_sync_mode, before_launch, probe_db_bytes
     )

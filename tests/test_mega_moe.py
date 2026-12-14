@@ -204,7 +204,8 @@ class MegaMoECase:
             shared_l2_weights=self.transformed_shared_l2_weights,
             cumulative_local_expert_recv_stats=cumulative_local_expert_recv_stats, activation_clamp=self.activation_clamp,
             rms_weight=rms_weight, rms_eps=self.rms_eps if rms_weight is not None else None,
-            low_latency=low_latency, timer=timer, combine_urma=combine_urma, before_launch=before_launch)
+            low_latency=low_latency, timer=timer, combine_urma=combine_urma, before_launch=before_launch,
+            probe_db_bytes=getattr(self, "probe_db_bytes", -1))
         return out
 
     def run_baseline(self, synchronize_compile=False):
@@ -368,8 +369,81 @@ def benchmark(case, skip_baseline_timing=False, low_latency=None, timer=None, sa
             f'Comm {averages[4] / fused_us / 1e3:5.1f} GB/s/rank{rms_perf}')
 
 
+def capture_packets(case, args, directory, timer):
+    """Only the dedicated clock-aligned test re-arms the single inbox before every launch."""
+    import hashlib
+    import numpy as np
+
+    buf = case.buffer
+    rank, world = buf.group.rank(), buf.group.size()
+    offset, stride, slots, chunks, chunk_rows, _, block_m = buf.handle.probe_layout
+    inbox = buf.buffer.narrow(0, offset, stride * slots).view(slots, stride)
+    # FF is a NaN in E4M3FN. Restrict the data-as-flag test to finite activations.
+    assert torch.isfinite(case.x[0].float()).all().item()
+    def forward(trace):
+        # The clock-align callback orders inbox reset on all ranks before release.
+        inbox.fill_(-1)
+        with case.clock_align.launch('packets') as (alignment, before_launch):
+            case.run_fused(low_latency=True, timer=timer if trace else None, before_launch=before_launch)
+        return alignment
+
+    if args.measure_timer:
+        for trace in (False, True):
+            bench_msprof(partial(forward, trace), kernel_names='mega_moe_impl', num_warmups=10, num_tests=30,
+                         backend='fast', barrier_comm_profiling=True,
+                         sample_csv=directory / f'rank{rank:04d}_probe{int(trace)}.csv')
+    else:
+        for _ in range(args.timer_warmups):
+            forward(False)
+    alignment = forward(True)
+    rx, tx = timer.cpu().numpy()
+    live = np.flatnonzero(rx[:, 0])
+    data = inbox.index_select(0, torch.as_tensor(live, device=inbox.device)).cpu().numpy()
+    x, sf = (v.view(torch.uint8).cpu().numpy() for v in case.x)
+    experts = buf.num_experts // world
+    route_ids = case.topk_idx.cpu().numpy().reshape(-1)
+    weights = case.topk_weights.cpu().numpy().view(np.uint32).reshape(-1)
+    unit, record = 512, 8
+    per_group = (unit - record) // (sf.shape[1] + record)
+    # Compare complete rows in route order, independent of SIMT atomic slot allocation.
+    def digest(rows):
+        h = hashlib.sha256()
+        for route, weight, values, scales in sorted(rows, key=lambda row: row[0]):
+            h.update(np.array([route, weight], dtype='<u4'))
+            h.update(values)
+            h.update(scales)
+        return h.hexdigest()
+
+    expected, received = {}, {}
+    for expert in np.unique(route_ids):
+        routes = np.flatnonzero(route_ids == expert)
+        expected[int(expert)] = digest((r, weights[r], x[r // buf.num_topk], sf[r // buf.num_topk]) for r in routes)
+    for slot, packet in zip(live, data):
+        count = int(rx[slot, 0])
+        base = count * buf.hidden
+        for row in range(count):
+            group, index = divmod(row, per_group)
+            start = base + group * unit
+            meta = start + per_group * sf.shape[1] + index * record
+            route, weight = packet[meta:meta + record].view('<u4')
+            scale = start + index * sf.shape[1]
+            received.setdefault(int(slot // chunks), []).append(
+                (route, weight, packet[row * buf.hidden:(row + 1) * buf.hidden], packet[scale:scale + sf.shape[1]]))
+
+    def events(records):
+        return {int(i): records[i].tolist() for i in np.flatnonzero(records[:, 0])}
+
+    directory.mkdir(parents=True, exist_ok=True)
+    result = dict(rank=rank, clock=alignment, experts=experts, chunks=chunks, chunk_rows=chunk_rows, block_m=block_m,
+                  counts=np.bincount(route_ids, minlength=buf.num_experts).tolist(), tx=events(tx), rx=events(rx),
+                  expected=expected, received={i: digest(rows) for i, rows in received.items()})
+    (directory / f'rank{rank:04d}_packets.json').write_text(json.dumps(result))
+
+
 def test(local_rank, args):
     rank, num_ranks, group = init_dist(local_rank, args.num_processes)
+
+    probe_db_bytes = getattr(args, 'probe_db_bytes', None)
 
     def select_policy(config):
         (hidden, intermediate), experts, topk, tokens, shared, _, _ = config
@@ -383,7 +457,8 @@ def test(local_rank, args):
         capacity = max(tokens, 1) if capacity is None else capacity
         num_bytes = deep_gemm._C.get_symm_buffer_size_for_mega_moe(
             num_ranks, experts, capacity, topk, hidden, intermediate, 'fp8xfp4', 'swiglu', shared,
-            5 if policies[config].union_sync == 'v5' else 0)[0]
+            5 if policies[config].union_sync == 'v5' else 0, probe_db_bytes is not None,
+            args.num_processes if probe_db_bytes is not None else 0)[0]
         return num_bytes, capacity, experts, topk, shared
 
     policies = {config: select_policy(config) for config in args.configs}
@@ -398,11 +473,17 @@ def test(local_rank, args):
         base = deep_gemm.SymmBuffer(
             group, experts, max(tokens, 1) if capacity is None else capacity, topk, hidden, intermediate,
             num_shared_experts=shared, union_sync=union_sync,
-            union_port_ids=rank_hosts if union_sync else None)
+            union_port_ids=rank_hosts if union_sync else None,
+            **({'probe_local_ranks': args.num_processes} if probe_db_bytes is not None else {}))
         if any(policies[config].combine_urma for config in layout_configs):
             base.prepare_combine_urma(None if num_ranks == 8 and args.num_processes == 8 else rank_hosts)
         bases[union_sync] = base
-    timer = allocate_timer(next(iter(bases.values())).buffer.device) if args.profile_timer or args.timer_dir is not None else None
+    root = next(iter(bases.values()))
+    if probe_db_bytes is not None:
+        _, _, slots, _, _, fields, _ = root.handle.probe_layout
+        timer = torch.empty((2, slots, fields), dtype=torch.int64, device=root.buffer.device)
+    else:
+        timer = allocate_timer(root.buffer.device) if args.profile_timer or args.timer_dir is not None else None
     clock_align = ClockAlign(group, args.clock_align_lead_us) if args.clock_align else None
     case_width = len(str(len(args.configs)))
     case_idx = 0
@@ -421,6 +502,7 @@ def test(local_rank, args):
             num_tokens = config[3]
             policy = policies[config]
             case.buffer.destroy()
+            case.probe_db_bytes = -1 if probe_db_bytes is None else probe_db_bytes
             case.combine_urma = policy.combine_urma
             case.buffer = deep_gemm.SymmBuffer(
                 group, num_experts, max(num_tokens, 1) if capacity is None else capacity, num_topk,
@@ -456,6 +538,9 @@ def test(local_rank, args):
                 prepare(case_config)
                 if local_rank == 0:
                     print(f'{config} | Combine={policies[case_config].backend} | ', end='', flush=True)
+                if probe_db_bytes is not None:
+                    capture_packets(case, args, args.timer_dir / f'case{case_idx:03d}_bs{num_tokens}_shared{shared}', timer)
+                    continue
                 if not args.skip_correctness:
                     sync_before_forward(group)
                     if case_idx == 1 and case.rms_weight is not None:
@@ -562,7 +647,14 @@ if __name__ == '__main__':
                         help='enable device timer for every fused profiling sample; --timer-dir alone only exports a trace')
     parser.add_argument('--skip-baseline-timing', action='store_true', help='keep reference correctness but omit reference profiling')
     parser.add_argument('--skip-baseline', action='store_true', help='skip baseline profiling and correctness checks')
+    parser.add_argument('--probe-db-bytes', type=int,
+                        help='Dispatch only. 1 per packet, 0 per expert, otherwise immediate expert 0 then byte threshold')
     args = parser.parse_args()
+    if args.probe_db_bytes is not None:
+        if (not args.clock_align or args.timer_dir is None or args.low_latency != '1' or
+                args.combine_policy == 'mte' or args.probe_db_bytes < 0):
+            parser.error('Packet probe requires --timer-dir, clock alignment, LL URMA and nonnegative DB bytes')
+        args.skip_baseline = True
     if args.measure_timer and args.timer_dir is None and args.samples_dir is None:
         parser.error('--measure-timer requires --timer-dir or --samples-dir')
     if args.profile_timer and args.skip_prof:
