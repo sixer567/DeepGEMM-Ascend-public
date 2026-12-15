@@ -9,7 +9,9 @@ namespace deep_gemm::urma {
 
 // CANN 9.2 UBC_CTP descriptors, matching the validated DeepEP WRITE/NOP path
 constexpr uint32_t kNumWQEBBBytes = 64;
-constexpr uint64_t kWriteHeader = 0x0000030030010000ULL;
+constexpr uint64_t kWriteHeader = 0x0000030030000000ULL;
+enum class WriteOrder : uint64_t { Normal = 0, Relaxed = 1 };
+constexpr uint64_t kFencedCompletion = 0x2d;  // RO | COMP_ORDER | FENCE | COMPLETION
 constexpr uint64_t kNopHeader = 0x0000110000000000ULL;
 constexpr PipeEvent<PIPE_MTE2, PIPE_S> kJettyCacheLoad{2};
 constexpr PipeEvent<PIPE_MTE3, PIPE_S> kJettyCacheStore{4};
@@ -213,7 +215,8 @@ struct Jetty {
         has_nop = false;
     }
 
-    __aicore__ uint32_t write_at(uint32_t head, uint32_t peer_idx, uint64_t dst_offset, __gm__ const void* src, uint32_t num_bytes) {
+    __aicore__ uint32_t write_at(uint32_t head, uint32_t peer_idx, uint64_t dst_offset, __gm__ const void* src,
+                                 uint32_t num_bytes, WriteOrder order = WriteOrder::Relaxed) {
         assert(peer_idx < kNumRanks and peer_idx != rank_idx);
         assert(head - state->start_head < state->sq_depth - 4);
         const auto& peer = state->peers[peer_idx];
@@ -221,7 +224,7 @@ struct Jetty {
         const auto wqe = wqe_stages + (static_cast<uint64_t>(stage_idx) * kNumWQEPerStage + num_written_wqes) * kNumWQEBBBytes / sizeof(uint64_t);
         const uint32_t slot_idx = head & (state->sq_depth - 1);
         const uint64_t owner = static_cast<uint64_t>((head & state->sq_depth) == 0) << 31;
-        wqe[0] = kWriteHeader | owner | slot_idx;
+        wqe[0] = kWriteHeader | (static_cast<uint64_t>(order) << 16) | owner | slot_idx;
         // Words 1..7: token, EID[0..1], token value, destination, byte count, source
         wqe[1] = peer.tp_token;
         wqe[2] = peer.eid[0];
@@ -264,9 +267,10 @@ struct Jetty {
         const auto wqe = wqe_stages +
             (static_cast<uint64_t>(stage_idx) * kNumWQEPerStage + num_written_wqes - 1) *
             kNumWQEBBBytes / sizeof(uint64_t);
-        wqe[0] |= (4ULL << 16) | (1ULL << 19) | (1ULL << 21);
-        if (strong_order)
-            wqe[0] = (wqe[0] & ~(7ULL << 16)) | (6ULL << 16);
+        // Set the full checkpoint flags independently of the original WRITE order.
+        constexpr uint64_t strong_fenced_completion = 0x2e;
+        const uint64_t flags = strong_order ? strong_fenced_completion : kFencedCompletion;
+        wqe[0] = (wqe[0] & ~(0xffULL << 16)) | (flags << 16);
         ++state->completions;
     }
 

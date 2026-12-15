@@ -2420,23 +2420,22 @@ __aicore__ inline void aiv1_epilogue_comm(__gm__ uint8_t* buffer, __gm__ rmsnorm
 #if DEEP_GEMM_COMBINE_URMA
 // Dispatch-only microbenchmark. All trace times come from the scalar system counter.
 // Stripe X across all lanes even for a single token. One warp packs each SF record.
-template <const auto& W>
-__simt_vf__ __aicore__ __launch_bounds__(layout::kNumDispatchThreads)
-void pack_dispatch(__gm__ uint8_t* buffer, __gm__ uint8_t* packet, __gm__ uint32_t* routes,
-                   uint32_t count, uint64_t epoch) {
+template <const auto& W, uint32_t Threads>
+__simt_callee__ __aicore__ inline void pack_rows(__gm__ uint8_t* buffer, __gm__ uint8_t* packet,
+                   __gm__ uint32_t* routes, uint32_t count, uint64_t epoch, uint32_t tid) {
     constexpr auto& c = W.config;
     using Packet = layout::DispatchPacket<c.hidden>;
     constexpr uint32_t warp = comm::kNumThreadsPerWarp;
     constexpr uint32_t vec = sizeof(uint4);
     static_assert(Packet::sf % vec == 0);
-    const uint32_t lane = threadIdx.x % warp;
+    const uint32_t lane = tid % warp;
     constexpr uint32_t vectors = c.hidden / vec;
-    for (uint32_t i = threadIdx.x; i < count * vectors; i += layout::kNumDispatchThreads) {
+    for (uint32_t i = tid; i < count * vectors; i += Threads) {
         const uint32_t token = asc_ldcg(routes + i / vectors) / c.num_topk;
         const auto x = W.input.acts.data.template get_ptr<uint4>(buffer, uint64_t{token} * c.hidden);
         asc_stcg(reinterpret_cast<__gm__ uint4*>(packet) + i, asc_ldcg(x + i % vectors));
     }
-    for (uint32_t row = threadIdx.x / warp; row < count; row += layout::kNumDispatchThreads / warp) {
+    for (uint32_t row = tid / warp; row < count; row += Threads / warp) {
         const uint32_t route = asc_ldcg(routes + row);
         const uint32_t token = route / c.num_topk;
         const auto sf = W.input.acts.sf.template get_ptr<uint4>(buffer, uint64_t{token} * c.num_input_sf_pairs);
@@ -2452,6 +2451,13 @@ void pack_dispatch(__gm__ uint8_t* buffer, __gm__ uint8_t* packet, __gm__ uint32
                 asc_stcg(reinterpret_cast<__gm__ uint64_t*>(group + Packet::unit) - 1, epoch);
         }
     }
+}
+
+template <const auto& W>
+__simt_vf__ __aicore__ __launch_bounds__(layout::kNumDispatchThreads)
+void pack_dispatch(__gm__ uint8_t* buffer, __gm__ uint8_t* packet, __gm__ uint32_t* routes,
+                   uint32_t count, uint64_t epoch) {
+    pack_rows<W, layout::kNumDispatchThreads>(buffer, packet, routes, count, epoch, threadIdx.x);
     asc_threadfence();
 }
 
@@ -2459,6 +2465,27 @@ struct PacketObservation {
     int64_t rows, core, first, tail, complete, last_miss, polls, begin;
 };
 static_assert(sizeof(PacketObservation) == layout::kPacketTraceFields * sizeof(int64_t));
+
+template <const auto& W>
+__simt_callee__ __aicore__ inline bool packet_ready(__gm__ uint8_t* buffer, uint32_t slot, uint32_t count,
+                                                   uint64_t epoch, bool& arrived) {
+    using Packet = layout::DispatchPacket<W.config.hidden>;
+    constexpr uint32_t warp = comm::kNumThreadsPerWarp;
+    const uint32_t lane = threadIdx.x % warp;
+    const auto packet = W.dispatch_inbox.get_ptr(buffer, uint64_t{slot} * W.dispatch_packet_bytes);
+    const uint32_t x_units = count * (W.config.hidden / Packet::unit);
+    const uint32_t units = x_units + simt::ceil_div(count, Packet::rows);
+    const auto tail = reinterpret_cast<__gm__ uint64_t*>(packet + units * Packet::unit) - 1;
+    arrived = asc_shfl(uint32_t(lane == 0 and asc_ldcg(tail) == epoch), 0) != 0;
+    if (!arrived)
+        return false;
+    uint32_t missing = 0;
+    for (uint32_t u = lane; u + 1 < units; u += warp) {
+        const auto word = asc_ldcg(reinterpret_cast<__gm__ uint64_t*>(packet + (u + 1) * Packet::unit) - 1);
+        missing |= u < x_units ? word == layout::kCombineSentinelU64 : word != epoch;
+    }
+    return asc_reduce_add(missing) == 0;
+}
 
 // A pending warp visits every chunk, including later chunks when the first is late.
 // Negative markers are resolved with the end of this VF on the next pass.
@@ -2516,20 +2543,8 @@ void probe_dispatch(__gm__ uint8_t* buffer, uint32_t core, uint32_t rank, uint64
             }
             if (done or finish)
                 continue;
-            const auto packet = W.dispatch_inbox.get_ptr(buffer, slot * W.dispatch_packet_bytes);
-            const uint32_t x_units = count * (c.hidden / Packet::unit);
-            const uint32_t units = x_units + simt::ceil_div(count, Packet::rows);
-            const auto tail = reinterpret_cast<__gm__ uint64_t*>(packet + units * Packet::unit) - 1;
-            const bool arrived = asc_shfl(uint32_t(lane == 0 and asc_ldcg(tail) == epoch), 0) != 0;
-            bool ready = false;
-            if (arrived) {
-                uint32_t missing = 0;
-                for (uint32_t u = lane; u + 1 < units; u += warp) {
-                    const auto word = asc_ldcg(reinterpret_cast<__gm__ uint64_t*>(packet + (u + 1) * Packet::unit) - 1);
-                    missing |= u < x_units ? word == layout::kCombineSentinelU64 : word != epoch;
-                }
-                ready = asc_reduce_add(missing) == 0;
-            }
+            bool arrived;
+            const bool ready = packet_ready<W>(buffer, slot, count, epoch, arrived);
             if (lane == 0) {
                 if constexpr (Trace) {
                     if (fresh) {
@@ -2630,8 +2645,10 @@ __aicore__ inline void dispatch_probe(__gm__ uint8_t* buffer, uint32_t rank, uin
     static_assert(sizeof(storage) + sizeof(raw_state) + sizeof(wqes) <= UBSizeBytes);
     uint32_t issued = 0, batch = 0, batch_bytes = 0;
     const auto submit = [&]() __aicore__ {
-        if (!batch_bytes)
+        if (!jetty.num_written_wqes)
             return;
+        // The SQ prefix copied by flush_stage and the doorbell must end at the same head.
+        const uint32_t final_head = jetty.stage_head + jetty.num_written_wqes;
         // Both producers must finish before ringing. Do not serialize the individual VFs.
         notify<PIPE_V, PIPE_S>(kMetadataDone);
         jetty.checkpoint_last_write();
@@ -2641,6 +2658,7 @@ __aicore__ inline void dispatch_probe(__gm__ uint8_t* buffer, uint32_t rank, uin
         if constexpr (Trace)
             issues[batch].packed = asc_get_system_cycle();
         wait<PIPE_MTE3, PIPE_S>(kCommDone);
+        state.head = final_head;
         jetty.commit();
         if constexpr (Trace) {
             issues[batch].doorbell = asc_get_system_cycle();
@@ -2675,10 +2693,11 @@ __aicore__ inline void dispatch_probe(__gm__ uint8_t* buffer, uint32_t rank, uin
             const int64_t start = Trace ? asc_get_system_cycle() : 0;
             asc_vf_call<pack_dispatch<W>>(dim3(threads, 1, 1), buffer, packet, routes, count, epoch);
             const int64_t issue = Trace ? asc_get_system_cycle() : 0;
-            if (!batch_bytes)
+            if (!jetty.num_written_wqes)
                 jetty.begin_stage(state.head);
-            state.head = jetty.write_at(state.head, peer, W.dispatch_inbox.offset + dst * W.dispatch_packet_bytes,
-                                        packet, bytes);
+            // TileXR dispatch uses flag 0 for the body and one fenced completion at the tail.
+            const uint32_t next_head = jetty.write_at(jetty.stage_head + jetty.num_written_wqes, peer,
+                W.dispatch_inbox.offset + dst * W.dispatch_packet_bytes, packet, bytes, urma::WriteOrder::Normal);
             batch_bytes += bytes;
             if constexpr (Trace) {
                 auto& t = issues[issued++];
@@ -2691,7 +2710,7 @@ __aicore__ inline void dispatch_probe(__gm__ uint8_t* buffer, uint32_t rank, uin
             }
             // Leave the same SQ reserve as the shared Dispatch/Combine path.
             constexpr uint32_t sq_reserve = 6;
-            const bool credit = state.head - state.start_head + sq_reserve >= state.sq_depth or
+            const bool credit = next_head - state.start_head + sq_reserve >= state.sq_depth or
                                 state.completions - state.completed + 1 >= state.cq_depth;
             if (DbBytes == 1 or (DbBytes and (expert == 0 or batch_bytes >= DbBytes)) or
                 jetty.num_written_wqes == kCombineWqeRows or credit)
@@ -2720,6 +2739,520 @@ __aicore__ inline void dispatch_probe(__gm__ uint8_t* buffer, uint32_t rank, uin
     if constexpr (Trace)
         wait<PIPE_V, PIPE_S>(kMetadataDone);
 }
+
+namespace packet_probe {
+constexpr uint32_t kThreads = layout::kNumDispatchThreads;
+constexpr uint32_t kWarp = comm::kNumThreadsPerWarp;
+constexpr uint32_t kBatch = kThreads / kWarp;
+constexpr uint32_t kFields = layout::kPacketTraceFields;
+constexpr uint32_t kWords = urma::kNumWQEBBBytes / sizeof(uint64_t);
+constexpr uint32_t kStages = 2, kReserve = 6;
+constexpr PipeEvent<PIPE_MTE3, PIPE_S> kStageDone{kCombineWqeDone.base + 1 - kStages};
+
+template <const auto& W>
+__simt_callee__ __aicore__ inline uint32_t peer_for(uint32_t rank, uint32_t step) {
+    constexpr uint32_t half = W.config.num_ranks / 2, local = W.dispatch_storage.probe_local_ranks;
+    if (step < half)
+        return (rank / half ^ 1u) * half + (rank + step) % half;
+    return rank / half * half + ((rank / local + 1 + (step - half) / local) % (half / local)) * local +
+           (rank + step) % local;
+}
+
+struct Job {
+    uint32_t peer, slot, destination, row, count, bytes;
+};
+
+struct Batch {
+    Job jobs[kBatch];
+    uint32_t count, more;
+};
+
+// Each lane selects a different (expert, peer). Compact ready work by WQE
+// count and byte prefix in UB. Unpublished slots are retried on the next pass.
+template <const auto& W, bool Trace, uint32_t DbBytes>
+__simt_vf__ __aicore__ __launch_bounds__(kThreads)
+void pack_batch(__gm__ uint8_t* buffer, __ubuf__ Batch* work, __ubuf__ uint32_t* next,
+                bool fresh, uint32_t phase, uint32_t expected, uint32_t rank, uint64_t epoch,
+                __ubuf__ urma::State<W.config.num_ranks>* state, __ubuf__ uint64_t* wqes,
+                uint32_t head, uint32_t core, uint32_t batch, uint32_t capacity, __gm__ int64_t* tx) {
+    constexpr auto& c = W.config;
+    constexpr auto& opt = W.dispatch_storage;
+    constexpr uint32_t experts = c.num_experts / c.num_ranks;
+    constexpr uint32_t remote = c.num_ranks - opt.probe_local_ranks;
+    constexpr uint32_t peers = (remote + opt.senders - 1) / opt.senders;
+    constexpr uint32_t chunks = W.dispatch_chunks_per_expert;
+    constexpr uint32_t wave = (kNumAICores + c.get_num_linear1_n_blocks() - 1) / c.get_num_linear1_n_blocks();
+    using Packet = layout::DispatchPacket<c.hidden>;
+    const uint32_t i = threadIdx.x / kWarp, lane = threadIdx.x % kWarp;
+    auto jobs = work->jobs;
+    if (i == 0) {
+        uint32_t used = 0, bytes = 0, pending = 0;
+        constexpr uint32_t tasks = opt.plan == layout::kProbeExpert ? peers : experts * peers;
+        for (uint32_t b = 0; b < tasks; b += kWarp) {
+            const uint32_t task = b + lane;
+            const uint32_t e = opt.plan == layout::kProbeExpert ? phase : task / peers;
+            const uint32_t step = core + task % peers * opt.senders;
+            const uint32_t cursor = task;
+            const uint32_t chunk = (!fresh && task < tasks) ? next[cursor] : 0;
+            const uint32_t row = chunk ? opt.first_rows + (chunk - 1) * layout::kDispatchChunkRows : 0;
+            bool active = task < tasks and step < remote and chunk < chunks;
+            if constexpr (opt.plan == layout::kProbeGroup)
+                active &= uint32_t(step >= c.num_ranks / 2) == phase;
+            if constexpr (opt.plan == layout::kProbeBlock) {
+                const uint32_t m = (step + opt.probe_local_ranks) * expected / c.num_ranks + row;
+                const uint32_t block = e * simt::ceil_div(expected, BLOCK_M) + m / BLOCK_M;
+                active &= (block == 0 ? 0u : (block < wave ? 1u : 2u)) == phase;
+            }
+            const uint32_t peer = peer_for<W>(rank, step);
+            const uint32_t idx = peer * experts + e;
+            const uint32_t slot = idx * chunks + chunk;
+            const uint32_t limit = chunk ? layout::kDispatchChunkRows : opt.first_rows;
+            uint32_t count = 0;
+            bool last = false;
+            if (active) {
+                if (asc_ldcg(W.dispatch_source_epoch.get_ptr(buffer, idx)) == epoch) {
+                    const uint32_t left = asc_ldcg(W.dispatch_source_rows.get_ptr(buffer, idx)) - row;
+                    count = left < limit ? left : limit;
+                    last = left <= limit;
+                } else if (asc_ldcg(W.dispatch_ready.get_ptr(buffer, slot)) == epoch) {
+                    count = limit;
+                }
+            }
+            const uint32_t len = count * c.hidden + simt::ceil_div(count, Packet::rows) * Packet::unit;
+            uint32_t n = count != 0, sum = len;
+            #pragma unroll
+            for (uint32_t delta = 1; delta < kWarp; delta *= 2) {
+                const auto dn = asc_shfl_up(n, delta), ds = asc_shfl_up(sum, delta);
+                if (lane >= delta) {
+                    n += dn;
+                    sum += ds;
+                }
+            }
+            const bool take = count && used + n <= capacity && (!DbBytes || bytes + sum - len < DbBytes);
+            if (take) {
+                auto& job = jobs[used + n - 1];
+                job.peer = peer;
+                job.slot = slot;
+                job.destination = (rank * experts + e) * chunks + chunk;
+                job.row = row;
+                job.count = count;
+                job.bytes = len;
+            }
+            const uint32_t after = last && (!count || take) ? chunks : chunk + uint32_t(take);
+            if (task < tasks)
+                next[cursor] = after;
+            pending += asc_reduce_add(uint32_t(active && after < chunks));
+            used += asc_reduce_add(uint32_t(take));
+            bytes += asc_shfl(sum, kWarp - 1);
+        }
+        if (!lane) {
+            work->count = used;
+            work->more = pending;
+        }
+    }
+    asc_syncthreads();
+    const uint32_t size = work->count;
+    if (i < size) {
+        const auto& j = jobs[i];
+        const auto& peer = state->peers[j.peer];
+        const auto packet = W.dispatch_send.get_ptr(buffer, uint64_t{j.slot} * W.dispatch_packet_bytes);
+        const auto routes = W.expert_token_topk_idx.get_ptr(buffer,
+            uint64_t{j.slot / chunks} * W.config.num_src_slots_per_expert + j.row);
+        const uint32_t h = head + i;
+        const uint32_t depth = state->sq_depth;
+        const uint64_t flag = i + 1 == size ? urma::kFencedCompletion : 0ULL;
+        auto w = wqes + i * kWords;
+        if (lane == 0)
+            w[0] = urma::kWriteHeader | (flag << 16) | (uint64_t{(h & depth) == 0} << 31) | (h & (depth - 1));
+        if (lane == 1) w[1] = peer.tp_token;
+        if (lane == 2 or lane == 3) w[lane] = peer.eid[lane - 2];
+        if (lane == 4) w[4] = peer.token_value;
+        if (lane == 5) w[5] = peer.base + W.dispatch_inbox.offset + uint64_t{j.destination} * W.dispatch_packet_bytes;
+        if (lane == 6) w[6] = j.bytes;
+        if (lane == 7) w[7] = reinterpret_cast<uint64_t>(packet);
+        if constexpr (Trace) {
+            if (!lane) {
+                auto t = tx + j.slot * kFields;
+                t[0] = j.count;
+                t[1] = core;
+                t[2] = jobs[0].slot;  // join to the batch timestamps on the host
+                t[5] = j.bytes;
+                t[6] = batch;
+            }
+        }
+        pack_rows<W, kWarp>(buffer, packet, routes, j.count, epoch, lane);
+    }
+    asc_threadfence();
+}
+
+template <const auto& W, bool Trace, uint32_t DbBytes>
+__aicore__ inline void send(__gm__ uint8_t* buffer, uint32_t rank, uint32_t core, uint32_t tokens,
+                            uint64_t epoch, __gm__ void* channels, __gm__ int64_t* timer) {
+    constexpr auto& c = W.config;
+    constexpr auto& opt = W.dispatch_storage;
+    constexpr uint32_t experts = c.num_experts / c.num_ranks;
+    constexpr uint32_t chunks = W.dispatch_chunks_per_expert;
+    constexpr uint32_t peers = ceil_div(c.num_ranks - opt.probe_local_ranks, opt.senders);
+    using Packet = layout::DispatchPacket<c.hidden>;
+    using State = urma::State<c.num_ranks>;
+    alignas(64) __ubuf__ uint8_t raw[aligned(sizeof(State), kDataBlockBytes)];
+    auto& state = *reinterpret_cast<__ubuf__ State*>(raw);
+    alignas(64) __ubuf__ uint64_t descriptors[kStages * (kBatch + 1) * kWords];
+    alignas(32) __ubuf__ Batch work[1];
+    alignas(32) __ubuf__ uint32_t next[(opt.plan == layout::kProbeExpert ? 1 : experts) * peers];
+    const auto cache = W.urma_jetty_cache.get_ptr(buffer, uint64_t{core} * layout::kJettyCacheBytesPerCore);
+    urma::Jetty<c.num_ranks, kStages, kBatch + 1, kStageDone> jetty(&state, descriptors, channels, rank, core, cache);
+    asc_sync_data_barrier(DSB_UB);  // publish scalar-initialized peer templates to SIMT
+    const int64_t initialized = Trace ? asc_get_system_cycle() : 0;
+    uint32_t batch = 0;
+    bool pending = false;
+    uint32_t key = 0;
+    int64_t start = 0, issue = 0, packed = 0, sq_issue = 0;
+    const auto ring = [&]() __aicore__ {
+        if (!pending)
+            return;
+        wait<PIPE_MTE3, PIPE_S>(kCommDone);
+        const int64_t sq_done = Trace ? asc_get_system_cycle() : 0;
+        jetty.commit();
+        if constexpr (Trace) {
+            const int64_t db = asc_get_system_cycle();
+            auto t = timer + (3 * W.dispatch_packet_count + key) * kFields;
+            asc_store_dev(t, start);
+            asc_store_dev(t + 1, issue);
+            asc_store_dev(t + 2, packed);
+            asc_store_dev(t + 3, db);
+            asc_store_dev(t + 4, sq_issue);
+            asc_store_dev(t + 5, sq_done);
+            asc_store_dev(t + 6, initialized);
+        }
+        pending = false;
+    };
+
+    constexpr uint32_t phases = opt.plan == layout::kProbeExpert ? experts : (opt.plan == layout::kProbeGroup ? 2 : 3);
+    const uint32_t expected = ceil_div(tokens * c.num_topk, experts);
+    bool fresh = true;
+    for (uint32_t phase = 0; phase < phases; ++phase) {
+        if constexpr (opt.plan == layout::kProbeExpert)
+            fresh = true;
+        comm::wait_until([&]() __aicore__ {
+            const uint32_t head = state.head;
+            const uint32_t capacity = min(kBatch, state.sq_depth - (head - state.start_head) - kReserve);
+            jetty.begin_stage(head);
+            const int64_t begin = Trace ? asc_get_system_cycle() : 0;
+            asc_vf_call<pack_batch<W, Trace, DbBytes>>(dim3(kThreads, 1, 1), buffer, work, next,
+                fresh, phase, expected, rank, epoch, &state, descriptors + jetty.stage_idx * (kBatch + 1) * kWords,
+                head, core, batch, capacity, Trace ? timer + W.dispatch_packet_count * kFields : nullptr);
+            const int64_t issued = Trace ? asc_get_system_cycle() : 0;
+            notify<PIPE_V, PIPE_S>(kMetadataDone);
+            ring();  // retire the previous MTE3 while this batch packs
+            wait<PIPE_V, PIPE_S>(kMetadataDone);
+            fresh = false;
+            const uint32_t size = work->count;
+            jetty.num_written_wqes = size;
+            if constexpr (Trace) {
+                start = begin;
+                issue = issued;
+                packed = asc_get_system_cycle();
+            }
+            jetty.flush_stage();
+            if (!size)
+                return !work->more;
+            notify<PIPE_MTE3, PIPE_S>(kCommDone);
+            if constexpr (Trace) {
+                key = work->jobs[0].slot;
+                sq_issue = asc_get_system_cycle();
+            }
+            state.head = head + size;
+            ++state.completions;
+            pending = true;
+            ++batch;
+            if (state.head - state.start_head + kReserve >= state.sq_depth or
+                state.completions - state.completed + 1 >= state.cq_depth) {
+                ring();
+                comm::wait_until([&]() __aicore__ { return jetty.poll() == state.completions; },
+                                 [&]() __aicore__ { comm::print_local_timeout(rank); });
+                state.start_head = state.head;
+            }
+            return !work->more;
+        }, [&]() __aicore__ { comm::print_local_timeout(rank); });
+        ring();
+    }
+    wait<PIPE_MTE3, PIPE_S, kStages>(kStageDone);
+    auto drain = urma::DrainState::capture(&state);
+    comm::wait_until([&]() __aicore__ { return drain.poll_ready(); },
+                     [&]() __aicore__ { comm::print_local_timeout(rank); });
+}
+
+struct Cursor {
+    uint32_t chunk, slot, rows, dst, src, row, ready;
+    uint32_t offset, total, base, fracs;
+    int64_t first, tail, miss, polls;
+};
+
+template <const auto& W, bool Trace, uint32_t Receivers>
+__simt_vf__ __aicore__ __launch_bounds__(kThreads)
+void scan(__gm__ uint8_t* buffer, uint32_t rank, uint32_t rx, uint64_t epoch,
+          uint32_t phase, __ubuf__ Cursor* cursors, __ubuf__ uint32_t* counters,
+          int64_t begin, int64_t scan_end, int64_t copy_end, __gm__ int64_t* copies, bool fresh, bool finish) {
+    constexpr auto& c = W.config;
+    constexpr auto& opt = W.dispatch_storage;
+    constexpr uint32_t experts = c.num_experts / c.num_ranks;
+    constexpr uint32_t stripes = (c.num_ranks + Receivers - 1) / Receivers;
+    constexpr uint32_t wave = (kNumAICores + c.get_num_linear1_n_blocks() - 1) / c.get_num_linear1_n_blocks();
+    using Packet = layout::DispatchPacket<c.hidden>;
+    const uint32_t lane = threadIdx.x % kWarp;
+    for (uint32_t task = threadIdx.x / kWarp; task < stripes * experts; task += kBatch) {
+        const uint32_t e = task / stripes, pos = task % stripes * Receivers + rx;
+        auto& r = cursors[task];
+        if (fresh and !lane) {
+            r.chunk = r.ready = r.total = 0;
+            if constexpr (Trace)
+                r.tail = r.polls = r.miss = 0;
+        }
+        if (pos >= c.num_ranks)
+            continue;
+        if constexpr (Trace) {
+            if (lane == 0 and r.ready)
+                asc_stcg(copies + r.slot * kFields + 3, copy_end);
+            if (lane == 0 and r.tail < 0)
+                r.tail = scan_end;
+        }
+        if (lane == 0)
+            r.ready = 0;
+        if (finish or (opt.plan == layout::kProbeExpert and e != phase) or
+            (opt.plan == layout::kProbeGroup and uint32_t(pos >= c.num_ranks / 2) != phase))
+            continue;
+        // Load each prefix once. Lanes of this warp reduce the preceding
+        // expert block counts in parallel and retain the result in UB.
+        if (!asc_shfl(lane ? 0u : r.total, 0)) {
+            uint32_t missing = 0, prior = 0, fracs = 0;
+            if (lane == e or (opt.plan == layout::kProbeBlock and lane < e)) {
+                missing = asc_ldcg(W.probe_prefix_epoch.get_ptr(buffer, lane)) != epoch;
+                if (!missing and opt.plan == layout::kProbeBlock) {
+                    const uint32_t n = asc_ldcg(W.expert_src_m_end.get_ptr(buffer,
+                        lane * c.src_m_end_gm_stride + c.num_ranks - 1));
+                    if (lane < e) prior = simt::ceil_div(n, BLOCK_M);
+                    else fracs = simt::ceil_div(n, FRAC_MN);
+                }
+            }
+            if (asc_reduce_add(missing)) {
+                if (!lane) asc_atomic_add(counters, 1u);
+                continue;
+            }
+            const uint32_t base = asc_reduce_add(prior);
+            const uint32_t extent = asc_shfl(fracs, e);
+            if (!lane) {
+                const auto ends = W.expert_src_m_end.get_ptr(buffer, e * c.src_m_end_gm_stride);
+                r.offset = pos ? asc_ldcg(ends + pos - 1) : 0;
+                r.total = layout::kCountArrivalBit | (asc_ldcg(ends + pos) - r.offset);
+                r.base = base;
+                r.fracs = extent;
+            }
+        }
+        const uint32_t total = asc_shfl(lane ? 0u : r.total, 0) & layout::kCountValueMask;
+        const uint32_t offset = asc_shfl(lane ? 0u : r.offset, 0);
+        const uint32_t chunk = asc_shfl(lane ? 0u : r.chunk, 0);
+        const uint32_t row = chunk ? opt.first_rows + (chunk - 1) * layout::kDispatchChunkRows : 0;
+        if (row >= total)
+            continue;
+        if constexpr (opt.plan == layout::kProbeBlock) {
+            const uint32_t base = asc_shfl(lane ? 0u : r.base, 0);
+            const uint32_t fracs = asc_shfl(lane ? 0u : r.fracs, 0);
+            const uint32_t blocks = simt::ceil_div(fracs, BLOCK_M / FRAC_MN);
+            const uint32_t small = fracs / blocks, larger = fracs % blocks;
+            const uint32_t f = (offset + row) / FRAC_MN;
+            const uint32_t split = (small + 1) * larger;
+            const uint32_t block = base + (f < split ? f / (small + 1) : larger + (f - split) / small);
+            if ((block == 0 ? 0u : (block < wave ? 1u : 2u)) != phase)
+                continue;
+        }
+        const uint32_t src = comm::probe_source<W>(rank, pos);
+        const uint32_t slot = (src * experts + e) * W.dispatch_chunks_per_expert + chunk;
+        const uint32_t limit = chunk ? layout::kDispatchChunkRows : opt.first_rows;
+        const uint32_t count = total - row < limit ? total - row : limit;
+        const bool local = src / opt.probe_local_ranks == rank / opt.probe_local_ranks;
+        bool arrived = local;
+        const bool ready = local or packet_ready<W>(buffer, slot, count, epoch, arrived);
+        if (!lane) {
+            if constexpr (Trace) {
+                if (!r.polls) r.first = begin;
+                ++r.polls;
+                if (arrived and !r.tail) r.tail = -1;
+                if (!ready) r.miss = begin;
+            }
+            if (ready) {
+                r.slot = slot;
+                r.rows = count;
+                r.dst = e * c.num_ranks * opt.capacity + offset + row;
+                r.src = src;
+                r.row = row;
+                r.ready = 1;
+                asc_atomic_add(counters + 1, 1u);
+            }
+            if (!ready or row + count < total)
+                asc_atomic_add(counters, 1u);
+        }
+    }
+}
+
+// Copy immediately on a successful scan. Disjoint prefix ranges allow any
+// arrival order, including local pulls and packets spanning two M-blocks.
+template <const auto& W, bool Trace, uint32_t Receivers>
+__simt_vf__ __aicore__ __launch_bounds__(kThreads)
+void move_rows(__gm__ uint8_t* buffer, uint32_t rank, uint32_t core, __ubuf__ int64_t* offsets,
+               __ubuf__ Cursor* cursors, __gm__ int64_t* timer, int64_t begin, int64_t end,
+               int64_t copy_begin, uint32_t round) {
+    constexpr auto& c = W.config;
+    constexpr uint32_t experts = c.num_experts / c.num_ranks;
+    constexpr uint32_t stripes = (c.num_ranks + Receivers - 1) / Receivers;
+    using Packet = layout::DispatchPacket<c.hidden>;
+    const uint32_t lane = threadIdx.x % kWarp;
+    for (uint32_t task = threadIdx.x / kWarp; task < stripes * experts; task += kBatch) {
+        auto& r = cursors[task];
+        if (!r.ready)
+            continue;
+        const bool local = r.src / W.dispatch_storage.probe_local_ranks == rank / W.dispatch_storage.probe_local_ranks;
+        const auto remote = local ? layout::SymBuffer::map(buffer, r.src, offsets) : buffer;
+        const auto packet = W.dispatch_inbox.get_ptr(buffer, uint64_t{r.slot} * W.dispatch_packet_bytes);
+        const auto routes = W.expert_token_topk_idx.get_ptr(remote,
+            uint64_t{rank * experts + task / stripes} * c.num_src_slots_per_expert + r.row);
+        for (uint32_t i = 0; i < r.rows; ++i) {
+            const uint64_t dst = r.dst + i;
+            const auto group = packet + r.rows * c.hidden + i / Packet::rows * Packet::unit;
+            const uint32_t index = i % Packet::rows;
+            uint64_t meta;
+            if (local) {
+                const uint32_t route = asc_ldcg(routes + i);
+                const uint64_t weight = asc_ldcg(W.input.topk_weights.template get_ptr<uint32_t>(remote, route));
+                meta = (weight << 32) | route;
+            } else {
+                meta = asc_ldcg(reinterpret_cast<__gm__ uint64_t*>(group + Packet::rows * Packet::sf) + index);
+            }
+            const uint64_t token = uint32_t(meta) / c.num_topk;
+            const auto x = local ? W.input.acts.data.template get_ptr<uint4>(remote, token * c.hidden) :
+                reinterpret_cast<__gm__ uint4*>(packet + i * c.hidden);
+            const auto sf = local ? W.input.acts.sf.template get_ptr<uint4>(remote, token * c.num_input_sf_pairs) :
+                reinterpret_cast<__gm__ uint4*>(group + index * Packet::sf);
+            const auto out = W.probe_x.template get_ptr<uint4>(buffer, dst * c.hidden);
+            for (uint32_t j = lane; j < c.hidden / sizeof(uint4); j += kWarp)
+                asc_stcg(out + j, asc_ldcg(x + j));
+            if (lane < Packet::sf / sizeof(uint4))
+                asc_stcg(W.probe_sf.template get_ptr<uint4>(buffer, dst * Packet::sf) + lane, asc_ldcg(sf + lane));
+            if (!lane)
+                asc_stcg(W.probe_meta.get_ptr(buffer, dst), meta);
+        }
+        if (!lane) {
+            if constexpr (Trace) {
+                auto t = timer + r.slot * kFields;
+                t[0] = r.rows;
+                t[1] = core;
+                t[2] = r.first;
+                t[3] = r.tail < 0 ? end : r.tail;
+                t[4] = end;
+                t[5] = r.miss;
+                t[6] = r.polls;
+                t[7] = begin;
+                auto copy = t + 2 * W.dispatch_packet_count * kFields;
+                copy[0] = r.rows;
+                copy[1] = r.dst;
+                copy[2] = copy_begin;
+                copy[4] = round;
+                r.tail = r.polls = r.miss = 0;
+            }
+            ++r.chunk;
+        }
+    }
+    asc_threadfence();
+}
+
+template <const auto& W, bool Trace, uint32_t Receivers>
+__aicore__ inline void receive(__gm__ uint8_t* buffer, uint32_t rank, uint32_t core, uint32_t rx,
+                               uint64_t epoch, __ubuf__ int64_t* offsets, __gm__ int64_t* timer) {
+    constexpr uint32_t experts = W.config.num_experts / W.config.num_ranks;
+    constexpr uint32_t tasks = ceil_div(W.config.num_ranks, Receivers) * experts;
+    constexpr uint32_t plan = W.dispatch_storage.plan;
+    constexpr uint32_t phases = plan == layout::kProbeExpert ? experts : (plan == layout::kProbeGroup ? 2 : 3);
+    alignas(32) __ubuf__ Cursor cursors[tasks];
+    alignas(32) __ubuf__ uint32_t counters[2];
+    int64_t scan_end = 0, copy_end = 0, scan_cycles = 0, move_cycles = 0;
+    uint32_t round = 0, idle = 0;
+    constexpr uint64_t plane = W.dispatch_packet_count * kFields;
+    for (uint32_t phase = 0; phase < phases; ++phase) {
+        comm::wait_until([&]() __aicore__ {
+            counters[0] = counters[1] = 0;
+            asc_sync_data_barrier(DSB_UB);
+            const int64_t begin = Trace ? asc_get_system_cycle() : 0;
+            asc_vf_call<scan<W, Trace, Receivers>>(dim3(kThreads, 1, 1), buffer, rank, rx, epoch, phase, cursors,
+                counters, begin, scan_end, copy_end, Trace ? timer + 2 * plane : nullptr, round == 0, false);
+            notify<PIPE_V, PIPE_S>(kMetadataDone);
+            wait<PIPE_V, PIPE_S>(kMetadataDone);
+            scan_end = Trace ? asc_get_system_cycle() : 0;
+            ++round;
+            if constexpr (Trace)
+                scan_cycles += scan_end - begin;
+            if (counters[1]) {
+                const int64_t copy_begin = Trace ? asc_get_system_cycle() : 0;
+                asc_vf_call<move_rows<W, Trace, Receivers>>(dim3(kThreads, 1, 1), buffer, rank, core, offsets,
+                    cursors, timer, begin, scan_end, copy_begin, round);
+                notify<PIPE_V, PIPE_S>(kMetadataDone);
+                wait<PIPE_V, PIPE_S>(kMetadataDone);
+                if constexpr (Trace) {
+                    copy_end = asc_get_system_cycle();
+                    move_cycles += copy_end - copy_begin;
+                }
+            } else if constexpr (Trace) {
+                ++idle;
+            }
+            return counters[0] == 0;
+        }, [&]() __aicore__ { comm::print_local_timeout(rank); });
+    }
+    if constexpr (Trace) {
+        // Resolve the final copy marker only after the last stores have retired.
+        asc_vf_call<scan<W, Trace, Receivers>>(dim3(kThreads, 1, 1), buffer, rank, rx, epoch, 0u, cursors,
+            counters, int64_t{0}, scan_end, copy_end, timer + 2 * plane, false, true);
+        notify<PIPE_V, PIPE_S>(kMetadataDone);
+        // Unused TX timestamps are filled from batch records by the host.
+        auto summary = timer + plane + core * kFields;
+        asc_store_dev(summary + 3, scan_cycles);
+        asc_store_dev(summary + 4, move_cycles);
+        asc_store_dev(summary + 7, int64_t{round});
+        asc_store_dev(summary + 2 * plane + 7, int64_t{idle});
+        wait<PIPE_V, PIPE_S>(kMetadataDone);
+    }
+}
+} // namespace packet_probe
+
+template <const auto& W, bool Trace, uint32_t DbBytes>
+__aicore__ inline void dispatch_pipeline(__gm__ uint8_t* buffer, uint32_t rank, uint32_t core,
+                                        uint32_t tokens, layout::SymBuffer sym, __gm__ void* channels,
+                                        __gm__ int64_t* timer) {
+    constexpr auto& opt = W.dispatch_storage;
+    constexpr uint32_t experts = W.config.num_experts / W.config.num_ranks;
+    static_assert(experts <= comm::kNumThreadsPerWarp);
+    static_assert(layout::DispatchPacket<W.config.hidden>::sf % sizeof(uint4) == 0);
+    const uint64_t epoch = asc_load_dev(&W.retired.get_ptr(buffer)->epoch) + 1ull;
+    const bool metadata = asc_get_sub_block_id() == 0;
+    constexpr uint32_t receivers = opt.senders == kNumAICores ? kNumAICores : kNumAICores - opt.senders;
+    const bool rx = opt.senders == kNumAICores or core >= opt.senders;
+    alignas(32) __ubuf__ int64_t offsets[W.config.num_ranks];
+    if (metadata or rx) {
+        copy_gm_to_ub(reinterpret_cast<__ubuf__ uint8_t*>(offsets), reinterpret_cast<__gm__ uint8_t*>(sym.offsets),
+                      1, sizeof(offsets), sizeof(offsets));
+        notify<PIPE_MTE2, PIPE_V>(kOffsetsFull);
+        wait<PIPE_MTE2, PIPE_V>(kOffsetsFull);
+    }
+    if (metadata) {
+        asc_vf_call<comm::build_metadata<W, true, false, true>>(dim3(layout::kNumDispatchThreads, 1, 1),
+            buffer, tokens, rank, core, offsets, nullptr, nullptr, int64_t{0});
+        notify<PIPE_V, PIPE_S>(kMetadataDone);
+        wait<PIPE_V, PIPE_S>(kMetadataDone);
+        return;
+    }
+    if (core < opt.senders)
+        packet_probe::send<W, Trace, DbBytes>(buffer, rank, core, tokens, epoch, channels, timer);
+    if (rx)
+        packet_probe::receive<W, Trace, receivers>(buffer, rank, core, core % receivers, epoch, offsets, timer);
+}
 #endif
 
 // kLowLatency trades early combine reduction for faster small-batch dispatch, scheduling, and tail preload
@@ -2728,7 +3261,9 @@ template <uint32_t kNumRanks, uint32_t kNumExperts, uint32_t kNumSharedExperts,
           bool kLowLatency, uint32_t kNumMaxProgressBlocks = 0, typename rmsnorm_type = bfloat16_t,
           bool kRMSNorm = false, bool kTimer = false, uint32_t kPodUnionSync = 0, bool kInterleaveNZ = false,
           bool kDispatchUrmaWrite = false, uint64_t kDispatchBase = 0,
-          uint32_t kDispatchCapacity = 0, uint32_t kDispatchExperts = 0, uint32_t kDispatchHidden = 0, uint32_t kProbeLocalRanks = 0, uint32_t kProbeDbBytes = 0>
+          uint32_t kDispatchCapacity = 0, uint32_t kDispatchExperts = 0, uint32_t kDispatchHidden = 0,
+          uint32_t kProbeLocalRanks = 0, uint32_t kProbeDbBytes = 0, uint32_t kProbePlan = 0,
+          uint32_t kProbeSenders = 8, uint32_t kProbeFirstRows = layout::kDispatchChunkRows>
 __global__ __mix__(1, 2) void mega_moe_impl(__gm__ rmsnorm_type* output, __gm__ int32_t* cumulative_local_expert_recv_stats,
                                             const layout::Weights weights, uint32_t num_tokens, float activation_clamp,
                                             layout::SymBuffer sym_buffer,
@@ -2741,7 +3276,8 @@ __global__ __mix__(1, 2) void mega_moe_impl(__gm__ rmsnorm_type* output, __gm__ 
         {kNumRanks, kNumExperts, kNumSharedExperts, kNumMaxTokensPerRank, kNumTopk, kHidden, kIntermediateHidden,
          static_cast<layout::PodUnionSync>(kPodUnionSync)},
         kNumMaxProgressBlocks, kDispatchUrmaWrite,
-        {kDispatchBase, kDispatchCapacity, kDispatchExperts, kDispatchHidden, kProbeLocalRanks}};
+        {kDispatchBase, kDispatchCapacity, kDispatchExperts, kDispatchHidden, kProbeLocalRanks,
+         kProbePlan, kProbeSenders, kProbeFirstRows}};
     constexpr auto& kConfig = kWorkspace.config;
     static_assert(kWorkspace.num_max_progress_blocks >= kConfig.get_num_max_progress_blocks());
     static_assert(kPodUnionSync == 0 or (kPodUnionSync >= 2 and kPodUnionSync <= 5));
@@ -2775,8 +3311,12 @@ __global__ __mix__(1, 2) void mega_moe_impl(__gm__ rmsnorm_type* output, __gm__ 
             if (core_idx == 0)
                 asc_store_dev(&kWorkspace.retired.get_ptr(buffer)->epoch, asc_load_dev(kWorkspace.dispatch_epoch.get_ptr(buffer)));
         } else {
-            dispatch_probe<kWorkspace, kProbeLocalRanks, kTimer, kProbeDbBytes>(buffer, rank_idx, core_idx, num_tokens,
-                                                               sym_buffer, urma_channels, timer_data);
+            if constexpr (kProbePlan)
+                dispatch_pipeline<kWorkspace, kTimer, kProbeDbBytes>(buffer, rank_idx, core_idx, num_tokens,
+                                                                    sym_buffer, urma_channels, timer_data);
+            else
+                dispatch_probe<kWorkspace, kProbeLocalRanks, kTimer, kProbeDbBytes>(buffer, rank_idx, core_idx, num_tokens,
+                                                                                   sym_buffer, urma_channels, timer_data);
             asc_sync_block_arrive(PIPE_MTE2, kCleanupReadyID);
         }
         return;

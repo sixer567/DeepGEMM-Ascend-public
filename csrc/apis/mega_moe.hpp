@@ -29,7 +29,8 @@ namespace py = pybind11;
 static layout::Workspace get_workspace(uint32_t num_ranks, uint32_t num_experts,
                                        uint32_t num_max_tokens_per_rank, uint32_t num_topk,
                                        uint32_t hidden, uint32_t intermediate_hidden, uint32_t num_shared_experts,
-                                       uint32_t pod_union_sync, bool dispatch_urma_write = false, uint32_t probe_local_ranks = 0) {
+                                       uint32_t pod_union_sync, bool dispatch_urma_write = false, uint32_t probe_local_ranks = 0,
+                                       uint32_t plan = 0, uint32_t senders = 8, uint32_t first_rows = layout::kDispatchChunkRows) {
     DJ_HOST_ASSERT(num_ranks > 0 and num_ranks < 256);
     const auto union_sync = static_cast<layout::PodUnionSync>(pod_union_sync);
     DJ_HOST_ASSERT(union_sync == layout::PodUnionSync::kOff, "M128/N512 currently supports V0 only");
@@ -45,8 +46,12 @@ static layout::Workspace get_workspace(uint32_t num_ranks, uint32_t num_experts,
                    layout::kCountArrivalBit);
     DJ_HOST_ASSERT(!probe_local_ranks or (dispatch_urma_write and hidden / MX_SF_DIVISOR * sizeof(int16_t) +
                    2 * sizeof(uint64_t) <= layout::kNumBufferAlignmentBytes));
+    DJ_HOST_ASSERT(!plan or (plan <= layout::kProbeBlock and probe_local_ranks and
+                   num_ranks % (2 * probe_local_ranks) == 0 and num_ranks >= kNumAICores and
+                   senders > 0 and senders <= kNumAICores and first_rows >= 1 and first_rows <= layout::kDispatchChunkRows));
     return layout::Workspace{{num_ranks, num_experts, num_shared_experts, num_max_tokens_per_rank,
-                              num_topk, hidden, intermediate_hidden, union_sync}, 0, dispatch_urma_write, {0, 0, 0, 0, probe_local_ranks}};
+                              num_topk, hidden, intermediate_hidden, union_sync}, 0, dispatch_urma_write,
+                              {0, 0, 0, 0, probe_local_ranks, plan, senders, first_rows}};
 }
 
 // The root Tensor owns the HCCL lease and peer offsets; data views borrow its memory
@@ -88,9 +93,13 @@ struct SymmBuffer {
         return combine_urma_rows;
     }
 
-    layout::Workspace get_workspace(layout::Config config, uint32_t probe_local_ranks = 0) {
-        if (!dispatch_storage.base)
-            dispatch_storage.probe_local_ranks = probe_local_ranks;
+    layout::Workspace get_workspace(layout::Config config, layout::DispatchStorage storage = {}) {
+        if (!dispatch_storage.base) {
+            dispatch_storage.probe_local_ranks = storage.probe_local_ranks;
+            dispatch_storage.plan = storage.plan;
+            dispatch_storage.senders = storage.senders;
+            dispatch_storage.first_rows = storage.first_rows;
+        }
         DJ_HOST_ASSERT(num_max_progress_blocks == 0 or pod_union_sync == config.pod_union_sync,
                        "POD Union 4x4 mode must match the registered buffer layout");
         const layout::Workspace workspace{config, num_max_progress_blocks, dispatch_urma_write, dispatch_storage};
@@ -100,6 +109,9 @@ struct SymmBuffer {
                 probe_layout = {int64_t(workspace.dispatch_inbox.offset), int64_t(workspace.dispatch_packet_bytes),
                                 int64_t(workspace.dispatch_packet_count), workspace.dispatch_chunks_per_expert,
                                 layout::kDispatchChunkRows, layout::kPacketTraceFields, layout::BLOCK_M};
+                if (dispatch_storage.plan)
+                    probe_layout.insert(probe_layout.end(), {int64_t(workspace.probe_x.offset), int64_t(workspace.probe_sf.offset),
+                        int64_t(workspace.probe_meta.offset), int64_t(workspace.probe_rows), kNumAICores, FRAC_MN});
             }
             DJ_HOST_ASSERT(workspace.next_offset <= dispatch_storage.base and
                            config.num_max_tokens_per_rank <= dispatch_storage.capacity and
@@ -131,12 +143,14 @@ static auto get_symm_buffer_size_for_mega_moe(
     uint32_t num_ranks, uint32_t num_experts, uint32_t num_max_tokens_per_rank, uint32_t num_topk,
     uint32_t hidden, uint32_t intermediate_hidden, const std::string& mma_type,
     const std::string& activation, uint32_t num_shared_experts = 0, uint32_t pod_union_sync = 0,
-    bool dispatch_urma_write = false, uint32_t probe_local_ranks = 0) {
+    bool dispatch_urma_write = false, uint32_t probe_local_ranks = 0, uint32_t plan = 0,
+    uint32_t senders = 8, uint32_t first_rows = layout::kDispatchChunkRows) {
     DJ_HOST_ASSERT(mma_type == "fp8xfp4" and activation == "swiglu");
     const auto workspace = get_workspace(num_ranks, num_experts, num_max_tokens_per_rank, num_topk,
-                                         hidden, intermediate_hidden, num_shared_experts, pod_union_sync, dispatch_urma_write, probe_local_ranks);
-    auto slice_input_buffers = [config = workspace.config, probe_local_ranks](SymmBuffer& handle) {
-        const auto workspace = handle.get_workspace(config, probe_local_ranks);
+                                         hidden, intermediate_hidden, num_shared_experts, pod_union_sync, dispatch_urma_write,
+                                         probe_local_ranks, plan, senders, first_rows);
+    auto slice_input_buffers = [config = workspace.config, storage = workspace.dispatch_storage](SymmBuffer& handle) {
+        const auto workspace = handle.get_workspace(config, storage);
         const auto& buffer = handle.buffer;
         DJ_HOST_ASSERT(buffer.dim() == 1 and buffer.scalar_type() == torch::kInt8 and buffer.is_contiguous());
         const int64_t num_tokens = config.num_max_tokens_per_rank;
@@ -250,7 +264,7 @@ static void fp8_fp4_mega_moe(
     DJ_HOST_ASSERT((probe_db_bytes >= 0) == (probe_local_ranks != 0));
     if (probe_local_ranks) {
         DJ_HOST_ASSERT(handle.dispatch_urma_write and (num_ranks / 2) % probe_local_ranks == 0);
-        const auto fields = 2 * workspace.dispatch_packet_count * layout::kPacketTraceFields;
+        const auto fields = (workspace.dispatch_storage.plan ? 4 : 2) * workspace.dispatch_packet_count * layout::kPacketTraceFields;
         DJ_HOST_ASSERT(not timer or (timer->scalar_type() == torch::kInt64 and timer->numel() == fields and
                        timer->is_contiguous() and timer->device() == y.device()));
     } else if (timer.has_value()) {
@@ -355,7 +369,8 @@ static void register_apis(py::module_& m) {
     m.def("get_symm_buffer_size_for_mega_moe", &get_symm_buffer_size_for_mega_moe,
           py::arg("num_ranks"), py::arg("num_experts"), py::arg("num_max_tokens_per_rank"), py::arg("num_topk"),
           py::arg("hidden"), py::arg("intermediate_hidden"), py::arg("mma_type"), py::arg("activation"),
-          py::arg("num_shared_experts") = 0, py::arg("pod_union_sync") = 0, py::arg("dispatch_urma_write") = false, py::arg("probe_local_ranks") = 0);
+          py::arg("num_shared_experts") = 0, py::arg("pod_union_sync") = 0, py::arg("dispatch_urma_write") = false, py::arg("probe_local_ranks") = 0,
+          py::arg("probe_plan") = 0, py::arg("probe_senders") = 8, py::arg("probe_first_rows") = layout::kDispatchChunkRows);
     m.def("fp8_fp4_mega_moe", &fp8_fp4_mega_moe,
           py::arg("y"), py::arg("l1_weights_tuple"), py::arg("l2_weights_tuple"),
           py::arg("shared_l1_weights_tuple_opt"), py::arg("shared_l2_weights_tuple_opt"),

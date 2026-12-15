@@ -369,6 +369,9 @@ def benchmark(case, skip_baseline_timing=False, low_latency=None, timer=None, sa
             f'Comm {averages[4] / fused_us / 1e3:5.1f} GB/s/rank{rms_perf}')
 
 
+PROBE_PLANS = ('legacy', 'expert', 'group', 'block')
+
+
 def capture_packets(case, args, directory, timer):
     """Only the dedicated clock-aligned test re-arms the single inbox before every launch."""
     import hashlib
@@ -376,7 +379,7 @@ def capture_packets(case, args, directory, timer):
 
     buf = case.buffer
     rank, world = buf.group.rank(), buf.group.size()
-    offset, stride, slots, chunks, chunk_rows, _, block_m = buf.handle.probe_layout
+    offset, stride, slots, chunks, chunk_rows, _, block_m, *output = buf.handle.probe_layout
     inbox = buf.buffer.narrow(0, offset, stride * slots).view(slots, stride)
     # FF is a NaN in E4M3FN. Restrict the data-as-flag test to finite activations.
     assert torch.isfinite(case.x[0].float()).all().item()
@@ -396,9 +399,23 @@ def capture_packets(case, args, directory, timer):
         for _ in range(args.timer_warmups):
             forward(False)
     alignment = forward(True)
-    rx, tx = timer.cpu().numpy()
+    rx, tx, *extra = timer.cpu().numpy()
+    diagnostics = {}
+    if extra:
+        copies, batches = extra
+        x_offset, sf_offset, meta_offset, capacity, cores, frac = output
+        # Each VF records one shared time interval, keyed by its first packet slot.
+        rx_cycles = np.column_stack((tx[:cores, [3, 4, 7]], batches[:cores, -1])).tolist()
+        active = np.flatnonzero(tx[:, 0])
+        keys = tx[active, 2]
+        tx[np.ix_(active, [2, 7, 3, 4])] = batches[keys, :4]
+        diagnostics = dict(plan=args.probe_plan, senders=args.probe_senders, first_rows=args.probe_first_rows,
+                           expert_stride=capacity // (buf.num_experts // world), frac=frac,
+                           batches={int(key): batches[key, :7].tolist() for key in np.unique(keys)},
+                           rx_cycles=rx_cycles)
     live = np.flatnonzero(rx[:, 0])
-    data = inbox.index_select(0, torch.as_tensor(live, device=inbox.device)).cpu().numpy()
+    if not extra:
+        data = inbox.index_select(0, torch.as_tensor(live, device=inbox.device)).cpu().numpy()
     x, sf = (v.view(torch.uint8).cpu().numpy() for v in case.x)
     experts = buf.num_experts // world
     route_ids = case.topk_idx.cpu().numpy().reshape(-1)
@@ -418,7 +435,27 @@ def capture_packets(case, args, directory, timer):
     for expert in np.unique(route_ids):
         routes = np.flatnonzero(route_ids == expert)
         expected[int(expert)] = digest((r, weights[r], x[r // buf.num_topk], sf[r // buf.num_topk]) for r in routes)
-    for slot, packet in zip(live, data):
+    if extra:
+        diagnostics['copies'] = {int(i): copies[i, :5].tolist() for i in live}
+        rows = np.concatenate([np.arange(copies[i, 1], copies[i, 1] + rx[i, 0]) for i in live]) if live.size else []
+        indices = torch.as_tensor(rows, device=inbox.device, dtype=torch.long)
+
+        def gather(start, width):
+            view = buf.buffer.narrow(0, start, capacity * width).view(capacity, width)
+            return view.index_select(0, indices).cpu().numpy().view(np.uint8)
+
+        values = gather(x_offset, buf.hidden)
+        scales = gather(sf_offset, sf.shape[1])
+        metadata = gather(meta_offset, record).view('<u4')
+        begin = 0
+        for slot in live:
+            stop = begin + int(rx[slot, 0])
+            received.setdefault(int(slot // chunks), []).extend(
+                (int(metadata[i, 0]), metadata[i, 1], values[i], scales[i]) for i in range(begin, stop))
+            begin = stop
+            if slot // chunks // experts // args.num_processes == rank // args.num_processes:
+                rx[slot, 0] = 0  # local copies have no matching URMA WRITE
+    for slot, packet in (() if extra else zip(live, data)):
         count = int(rx[slot, 0])
         base = count * buf.hidden
         for row in range(count):
@@ -436,7 +473,7 @@ def capture_packets(case, args, directory, timer):
     directory.mkdir(parents=True, exist_ok=True)
     result = dict(rank=rank, clock=alignment, experts=experts, chunks=chunks, chunk_rows=chunk_rows, block_m=block_m,
                   counts=np.bincount(route_ids, minlength=buf.num_experts).tolist(), tx=events(tx), rx=events(rx),
-                  expected=expected, received={i: digest(rows) for i, rows in received.items()})
+                  expected=expected, received={i: digest(rows) for i, rows in received.items()}, **diagnostics)
     (directory / f'rank{rank:04d}_packets.json').write_text(json.dumps(result))
 
 
@@ -444,6 +481,7 @@ def test(local_rank, args):
     rank, num_ranks, group = init_dist(local_rank, args.num_processes)
 
     probe_db_bytes = getattr(args, 'probe_db_bytes', None)
+    probe_options = (PROBE_PLANS.index(args.probe_plan), args.probe_senders, args.probe_first_rows) if probe_db_bytes is not None else ()
 
     def select_policy(config):
         (hidden, intermediate), experts, topk, tokens, shared, _, _ = config
@@ -458,7 +496,7 @@ def test(local_rank, args):
         num_bytes = deep_gemm._C.get_symm_buffer_size_for_mega_moe(
             num_ranks, experts, capacity, topk, hidden, intermediate, 'fp8xfp4', 'swiglu', shared,
             5 if policies[config].union_sync == 'v5' else 0, probe_db_bytes is not None,
-            args.num_processes if probe_db_bytes is not None else 0)[0]
+            args.num_processes if probe_db_bytes is not None else 0, *probe_options)[0]
         return num_bytes, capacity, experts, topk, shared
 
     policies = {config: select_policy(config) for config in args.configs}
@@ -474,14 +512,15 @@ def test(local_rank, args):
             group, experts, max(tokens, 1) if capacity is None else capacity, topk, hidden, intermediate,
             num_shared_experts=shared, union_sync=union_sync,
             union_port_ids=rank_hosts if union_sync else None,
-            **({'probe_local_ranks': args.num_processes} if probe_db_bytes is not None else {}))
+            **(dict(probe_local_ranks=args.num_processes, probe_plan=probe_options[0],
+                    probe_senders=args.probe_senders, probe_first_rows=args.probe_first_rows) if probe_options else {}))
         if any(policies[config].combine_urma for config in layout_configs):
             base.prepare_combine_urma(None if num_ranks == 8 and args.num_processes == 8 else rank_hosts)
         bases[union_sync] = base
     root = next(iter(bases.values()))
     if probe_db_bytes is not None:
-        _, _, slots, _, _, fields, _ = root.handle.probe_layout
-        timer = torch.empty((2, slots, fields), dtype=torch.int64, device=root.buffer.device)
+        _, _, slots, _, _, fields, _, *output = root.handle.probe_layout
+        timer = torch.empty((4 if output else 2, slots, fields), dtype=torch.int64, device=root.buffer.device)
     else:
         timer = allocate_timer(root.buffer.device) if args.profile_timer or args.timer_dir is not None else None
     clock_align = ClockAlign(group, args.clock_align_lead_us) if args.clock_align else None
@@ -649,7 +688,12 @@ if __name__ == '__main__':
     parser.add_argument('--skip-baseline', action='store_true', help='skip baseline profiling and correctness checks')
     parser.add_argument('--probe-db-bytes', type=int,
                         help='Dispatch only. 1 per packet, 0 per expert, otherwise immediate expert 0 then byte threshold')
+    parser.add_argument('--probe-plan', choices=PROBE_PLANS, default='legacy')
+    parser.add_argument('--probe-senders', type=int, choices=(8, 16, 32), default=8)
+    parser.add_argument('--probe-first-rows', type=int, choices=range(1, 17), default=16)
     args = parser.parse_args()
+    if args.probe_plan != 'legacy' and args.probe_db_bytes is None:
+        args.probe_db_bytes = 0
     if args.probe_db_bytes is not None:
         if (not args.clock_align or args.timer_dir is None or args.low_latency != '1' or
                 args.combine_policy == 'mte' or args.probe_db_bytes < 0):

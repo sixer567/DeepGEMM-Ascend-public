@@ -279,11 +279,13 @@ struct RetiredState {
     uint64_t epoch, num_experts, metadata_end, prev_tokens;
 };
 
+enum ProbePlan : uint32_t { kProbeLegacy, kProbeExpert, kProbeGroup, kProbeBlock };
 struct DispatchStorage {
     // Keep the fused packet ABI unchanged when the standalone probe is off.
     uint64_t base = 0;
     uint32_t capacity = 0, experts = 0, hidden = 0;
     uint32_t probe_local_ranks = 0;
+    uint32_t plan = kProbeLegacy, senders = kNumAICores / 4, first_rows = kDispatchChunkRows;
 };
 
 // GM workspace layout; all offsets are relative to the allocation base
@@ -395,7 +397,10 @@ public:
     // Keep Dispatch packet addresses fixed across views of the registered root.
     DispatchStorage dispatch_storage;
     uint64_t dispatch_next_offset = dispatch_urma_write ? dispatch_storage.base : next_offset;
-    const uint32_t dispatch_chunks_per_expert = ceil_div(dispatch_storage.capacity, kDispatchChunkRows);
+    const uint32_t dispatch_chunks_per_expert = dispatch_storage.plan
+        ? 1 + ceil_div(dispatch_storage.capacity > dispatch_storage.first_rows
+                       ? dispatch_storage.capacity - dispatch_storage.first_rows : 0u, kDispatchChunkRows)
+        : ceil_div(dispatch_storage.capacity, kDispatchChunkRows);
     // Fused slots keep the 32B header. Probe slots start directly with aligned X.
     const uint64_t dispatch_sf_bytes = dispatch_storage.hidden / MX_SF_DIVISOR * sizeof(int16_t);
     const uint64_t dispatch_packet_bytes = dispatch_storage.probe_local_ranks
@@ -415,6 +420,17 @@ public:
     Buffer<uint64_t, kL2SectorBytes> dispatch_ready{
         dispatch_next_offset, dispatch_packet_count, dispatch_urma_write ? kL2SectorBytes : 1};
 
+    // No GEMM consumer retires ring slots in the probe. Keep every received row
+    // until the host has checked X, SF and the original route/weight pair.
+    const uint64_t probe_rows = dispatch_storage.plan
+        ? uint64_t{dispatch_storage.experts} * dispatch_storage.capacity : 0;
+    const uint64_t probe_alignment = probe_rows ? kNumBufferAlignmentBytes : 1;
+    Buffer<uint8_t> probe_x{dispatch_next_offset, probe_rows * dispatch_storage.hidden, probe_alignment};
+    Buffer<uint8_t> probe_sf{dispatch_next_offset, probe_rows * dispatch_sf_bytes, probe_alignment};
+    Buffer<uint64_t> probe_meta{dispatch_next_offset, probe_rows, probe_alignment};
+    Buffer<uint64_t> probe_prefix_epoch{dispatch_next_offset, dispatch_storage.plan ? dispatch_storage.experts : 0u,
+                                        probe_rows ? kL2SectorBytes : 1u};
+
     const uint64_t num_aligned_bytes = aligned(
         next_offset > dispatch_next_offset ? next_offset : dispatch_next_offset, 2 * 1024 * 1024);
 
@@ -423,7 +439,8 @@ public:
         config(config), num_max_progress_blocks(num_max_progress_blocks ? num_max_progress_blocks : config.get_num_max_progress_blocks()),
         dispatch_urma_write(dispatch_urma_write),
         dispatch_storage(storage.base ? storage : DispatchStorage{
-            next_offset, config.num_max_tokens_per_rank, config.num_experts, config.hidden, storage.probe_local_ranks}) {}
+            next_offset, config.num_max_tokens_per_rank, config.num_experts, config.hidden, storage.probe_local_ranks,
+            storage.plan, storage.senders, storage.first_rows}) {}
 };
 
 } // namespace deep_gemm::mega_moe::layout

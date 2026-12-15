@@ -188,7 +188,8 @@ class TimerTests(unittest.TestCase):
                 for i in range(rows // 16):
                     traces[src]['tx'][i] = [16, 0, 1010, 1020, 1030, 84992, i, 1011]
                     end = 1100 + i if src == 2 else 1200 + i
-                    traces[0]['rx'][src * 8 + i] = [16, 1, 1000, 1080, end, 1050, end - 1, 2]
+                    # PacketObservation stores the poll count before the final check's start cycle.
+                    traces[0]['rx'][src * 8 + i] = [16, 1, 1000, 1080, end, 1050, 6, end - 1]
             for path, data in zip(paths, traces):
                 path.write_text(json.dumps(data))
             runner.verify(args, output)
@@ -196,7 +197,10 @@ class TimerTests(unittest.TestCase):
                 self.assertEqual([(r['rows'], r['remote_complete']) for r in csv.DictReader(stream)],
                                  [('128', '105'), ('128', '205')])
             with (output / 'bs256_packets.csv').open() as stream:
-                self.assertEqual(next(csv.DictReader(stream))['elapsed'], '68')
+                packet = next(csv.DictReader(stream))
+                self.assertEqual(packet['elapsed'], '68')
+                self.assertEqual(packet['polls'], '6')
+                self.assertEqual(packet['check_begin'], '99')
             traces[0]['received'][2] = 'corrupt'
             paths[0].write_text(json.dumps(traces[0]))
             with self.assertRaisesRegex(ValueError, 'packet data mismatch'):

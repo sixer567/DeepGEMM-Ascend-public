@@ -120,7 +120,8 @@ def launch(args, output, code):
             if os.environ.get('MEGAMOE_EP64_RESTRICTED_SSH') != '1':
                 test += ['--clock-align', str(args.clock_align), '--clock-align-lead-us', str(args.clock_align_lead_us)]
             if args.probe_db_bytes is not None:
-                test += ['--probe-db-bytes', str(args.probe_db_bytes)]
+                test += ['--probe-db-bytes', str(args.probe_db_bytes), '--probe-plan', args.probe_plan,
+                         '--probe-senders', str(args.probe_senders), '--probe-first-rows', str(args.probe_first_rows)]
             if args.measure_timer:
                 test.append('--measure-timer')
             if args.timer or args.measure_timer:
@@ -195,12 +196,52 @@ def summarize_rank_samples(samples):
                 all_rank_duration_us=distribution([x for row in samples for x in row]))
 
 
+def probe_sources(dst, world, local, plan):
+    half = world // 2
+    home = dst // local * local
+    own = list(range(home, home + local))
+    cross = [(dst // half ^ 1) * half + (dst - i) % half for i in range(half)]
+    same = [dst // half * half + (dst // local - h) % (half // local) * local + (dst - i) % local
+            for h in range(1, half // local) for i in range(local)]
+    return (cross + own if plan == 'group' else own + cross) + same
+
+
+def probe_chunks(rows, first, size):
+    if rows:
+        yield 0, min(first, rows)
+    for row in range(first, rows, size):
+        yield row, min(size, rows - row)
+
+
+def probe_blocks(rows, m, frac=16):
+    # Same FRAC_MN balancing as layout::get_expert_block_rows.
+    if not rows:
+        return
+    blocks = (rows + m - 1) // m
+    small, larger = divmod((rows + frac - 1) // frac, blocks)
+    begin = 0
+    for i in range(blocks):
+        end = min(rows, begin + (small + (i < larger)) * frac)
+        yield begin, end
+        begin = end
+
+
 def verify_packets(args, output):
     world, local = len(args.hosts) * args.num_processes, args.num_processes
     half = world // 2
     for case, bs in enumerate(args.num_tokens, 1):
         paths = [output / f'node{r // local:02d}' / f'case{case:03d}_bs{bs}_shared1' for r in range(world)]
         traces = [json.loads((path / f'rank{r:04d}_packets.json').read_text()) for r, path in enumerate(paths)]
+        plan = traces[0].get('plan', 'legacy')
+        pipeline = plan != 'legacy'
+        if pipeline:
+            with (output / f'bs{bs}_rx_cores.csv').open('w', newline='') as stream:
+                writer = csv.writer(stream)
+                writer.writerow(['rank', 'core', 'scan_cycles', 'move_cycles', 'rounds', 'idle_rounds'])
+                for rank, trace in enumerate(traces):
+                    for core, summary in enumerate(trace['rx_cycles']):
+                        if summary[2]:
+                            writer.writerow([rank, core, *summary])
         if args.measure_timer:
             samples = {}
             for mode in (0, 1):
@@ -218,7 +259,8 @@ def verify_packets(args, output):
         with (output / f'bs{bs}_packets.csv').open('w', newline='') as pf, (output / f'bs{bs}_blocks.csv').open('w', newline='') as bf:
             packets, blocks = csv.writer(pf), csv.writer(bf)
             packets.writerow(cols)
-            blocks.writerow(['dst', 'pool_block', 'expert', 'm_block', 'rows', 'remote_complete'])
+            blocks.writerow(['dst', 'pool_block', 'expert', 'm_block', 'rows', 'remote_complete'] +
+                            (['copy_complete'] if pipeline else []))
             seen = 0
             for dst, recv in enumerate(traces):
                 experts, chunks, size = recv['experts'], recv['chunks'], recv['chunk_rows']
@@ -228,24 +270,38 @@ def verify_packets(args, output):
                 # Fill the same expert continuously, including across both host-group boundaries.
                 sources = sorted(range(world), key=lambda s: (0 if s // local == dst // local else
                                   1 if s // half != dst // half else 2, (dst - s) % half))
+                if pipeline:
+                    sources = probe_sources(dst, world, local, plan)
+                first_rows = recv.get('first_rows', size)
+                copied = 0
                 pool = 0
                 for expert in range(experts):
-                    cursor, times = 0, {}
+                    cursor, times, moves = 0, [], []
                     for src in sources:
                         send = traces[src]
                         target, origin = dst * experts + expert, src * experts + expert
                         rows = send['counts'][target]
-                        if src // local != dst // local and rows:
+                        remote = src // local != dst // local
+                        if (remote or pipeline) and rows:
                             if send['expected'][str(target)] != recv['received'][str(origin)]:
                                 raise ValueError(f'packet data mismatch {src=} {dst=} {expert=}')
                             tx_clock = send['clock']
                             if tx_clock['reference_cycle'] != ref:
                                 raise ValueError('mismatched clock reference')
-                            for chunk, row in enumerate(range(0, rows, size)):
+                            for chunk, (row, count) in enumerate(probe_chunks(rows, first_rows, size)):
+                                if pipeline:
+                                    length, offset, move, moved, _ = recv['copies'][str(origin * chunks + chunk)]
+                                    if (length != count or offset != expert * recv['expert_stride'] + cursor + row or
+                                            not 0 < move <= moved):
+                                        raise ValueError(f'invalid copy {src=} {dst=} {expert=} {chunk=}')
+                                    moves.append((cursor + row, cursor + row + count, moved + clock['offset_cycles'] - ref))
+                                    copied += 1
+                                if not remote:
+                                    continue
                                 n, tc, start, packed, db, length, batch, issue = send['tx'][str(target * chunks + chunk)]
-                                nr, rc, first, tail, end, miss, begin, polls = recv['rx'][str(origin * chunks + chunk)]
-                                if not (n == nr == min(size, rows - row) and 0 < start <= issue <= packed <= db and
-                                        0 < first <= tail <= end and first <= begin <= end and polls):
+                                nr, rc, first, tail, end, miss, polls, begin = recv['rx'][str(origin * chunks + chunk)]
+                                if not (n == nr == count and 0 < start <= issue <= packed <= db and
+                                        0 < first <= tail <= end and first <= begin <= end and polls > 0):
                                     raise ValueError(f'invalid trace {src=} {dst=} {expert=} {chunk=}')
                                 start, issue, packed, db = [t + tx_clock['offset_cycles'] - ref for t in (start, issue, packed, db)]
                                 first, tail, begin, end = [t + clock['offset_cycles'] - ref for t in (first, tail, begin, end)]
@@ -254,12 +310,16 @@ def verify_packets(args, output):
                                                   begin, end, polls, end - db,
                                                   clock['error_bound_cycles'] + tx_clock['error_bound_cycles']])
                                 seen += 1
-                                for block in range((cursor + row) // m, (cursor + row + n - 1) // m + 1):
-                                    times[block] = max(times.get(block, end), end)
+                                times.append((cursor + row, cursor + row + n, end))
                         cursor += rows
-                    for block, row in enumerate(range(0, cursor, m)):
-                        blocks.writerow([dst, pool, expert, block, min(m, cursor - row), times.get(block, '')])
+                    spans = probe_blocks(cursor, m, recv['frac']) if pipeline else ((r, min(cursor, r + m)) for r in range(0, cursor, m))
+                    for block, (lo, hi) in enumerate(spans):
+                        remote_end = max((t for a, b, t in times if a < hi and lo < b), default='')
+                        copied_end = [max(t for a, b, t in moves if a < hi and lo < b)] if pipeline else []
+                        blocks.writerow([dst, pool, expert, block, hi - lo, remote_end, *copied_end])
                         pool += 1
+                if pipeline and copied != len(recv['copies']):
+                    raise ValueError(f'unpaired copies at {dst=}')
             if seen != sum(len(t['tx']) for t in traces) or seen != sum(len(t['rx']) for t in traces):
                 raise ValueError('unpaired packets')
             print(f'BS={bs} verified {seen} packets, system cycles relative to aligned release')
@@ -378,7 +438,12 @@ def main():
         parser.set_defaults(hosts=DEPLOYED_HOSTS, python=DEPLOYED_PYTHON, env_file=str(deployed_env), port=47731)
     restricted = os.environ.get('MEGAMOE_EP64_RESTRICTED_SSH') == '1'
     parser.add_argument('--probe-db-bytes', type=int, help='Dispatch only. 1 per packet, 0 per expert, N hybrid')
+    parser.add_argument('--probe-plan', choices=('legacy', 'expert', 'group', 'block'), default='legacy')
+    parser.add_argument('--probe-senders', type=int, choices=(8, 16, 32), default=8)
+    parser.add_argument('--probe-first-rows', type=int, choices=range(1, 17), default=16)
     args = parser.parse_args()
+    if args.probe_plan != 'legacy' and args.probe_db_bytes is None:
+        args.probe_db_bytes = 0
     if args.probe_db_bytes is not None:
         if (args.probe_db_bytes < 0 or not args.clock_align or args.low_latency != 1
                 or args.combine_policy == 'mte' or len(args.hosts) % 2):
