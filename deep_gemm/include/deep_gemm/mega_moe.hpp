@@ -1423,7 +1423,7 @@ void vf_build_dispatch_chunk_wqes(__gm__ uint8_t* buffer,
         const uint32_t h_so = head + count + 1;
         auto w_so = wqe_out + uint64_t{count + 1} * urma::kNumWQEWords;
         if (lane == 0)
-            w_so[0] = urma::kWriteHeader | (urma::kStrongFenced << urma::kWriteOrderShift) |
+            w_so[0] = urma::kWriteHeader | (urma::kStrongFencedCompletion << urma::kWriteOrderShift) |
                       (static_cast<uint64_t>((h_so & sq_depth) == 0) << urma::kOwnerBitShift) | (h_so & sq_mask);
         if (lane == 1) w_so[1] = peer.tp_token;
         if (lane == 2 or lane == 3) w_so[lane] = peer.eid[lane - 2];
@@ -1979,7 +1979,7 @@ __aicore__ inline void aiv1_epilogue_comm(__gm__ uint8_t* buffer, __gm__ rmsnorm
                     return;
                 notify<PIPE_V, PIPE_S>(kMetadataDone);
                 wait<PIPE_V, PIPE_S>(kMetadataDone);
-                jetty.checkpoint_last_write(true);
+                asc_sync_data_barrier(DSB_UB);
                 jetty.flush_stage();
                 wait_for_stores();
                 jetty.commit();
@@ -2005,8 +2005,11 @@ __aicore__ inline void aiv1_epilogue_comm(__gm__ uint8_t* buffer, __gm__ rmsnorm
                         if (peer < kConfig.num_ranks and jetty.has_peer(peer)) {
                             for (uint32_t e = 0; e < experts_per_rank; ++e) {
                                 const uint32_t expert = peer * experts_per_rank + e;
-                                if (asc_load_dev(kWorkspace.dispatch_source_epoch.get_ptr(buffer, expert)) != current_epoch)
+                                if (asc_load_dev(kWorkspace.dispatch_source_epoch.get_ptr(buffer, expert)) != current_epoch) {
+                                    if constexpr (kFastWqeMode)
+                                        flush_dispatch_batch();
                                     return false;
+                                }
                                 asc_sync_data_barrier(DSB_DDR);
                                 const uint32_t rows = asc_load_dev(kWorkspace.dispatch_source_rows.get_ptr(buffer, expert));
                                 const uint32_t warm = rows >> 24;
@@ -2170,6 +2173,7 @@ __aicore__ inline void aiv1_epilogue_comm(__gm__ uint8_t* buffer, __gm__ rmsnorm
                         remote_x_offset, remote_sf_offset, remote_ready_offset, count);
                     jetty.num_written_wqes += needed_wqes;
                     jetty_state->head += needed_wqes;
+                    ++jetty_state->completions;
                     fast_progressed = true;
                     if (mte_prefix) {
                         next_expert();
