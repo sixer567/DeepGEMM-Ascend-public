@@ -9,7 +9,15 @@ namespace deep_gemm::urma {
 
 // CANN 9.2 UBC_CTP descriptors, matching the validated DeepEP WRITE/NOP path
 constexpr uint32_t kNumWQEBBBytes = 64;
-constexpr uint64_t kWriteHeader = 0x0000030030010000ULL;
+constexpr uint32_t kNumWQEWords = kNumWQEBBBytes / sizeof(uint64_t);
+constexpr uint32_t kWriteOrderShift = 16;
+constexpr uint32_t kOwnerBitShift = 31;
+constexpr uint64_t kWriteFlagsMask = 0xffULL;
+constexpr uint64_t kWriteHeader = 0x0000030030000000ULL;
+enum class WriteOrder : uint64_t { Normal = 0, Relaxed = 1 };
+constexpr uint64_t kFencedCompletion = 0x2d;        // RO | COMP_ORDER | FENCE | COMPLETION
+constexpr uint64_t kStrongFenced = 0x0e;            // SO | COMP_ORDER | FENCE
+constexpr uint64_t kStrongFencedCompletion = 0x2e;  // SO | COMP_ORDER | FENCE | COMPLETION
 constexpr uint64_t kNopHeader = 0x0000110000000000ULL;
 constexpr PipeEvent<PIPE_MTE2, PIPE_S> kJettyCacheLoad{2};
 constexpr PipeEvent<PIPE_MTE3, PIPE_S> kJettyCacheStore{4};
@@ -213,15 +221,20 @@ struct Jetty {
         has_nop = false;
     }
 
-    __aicore__ uint32_t write_at(uint32_t head, uint32_t peer_idx, uint64_t dst_offset, __gm__ const void* src, uint32_t num_bytes) {
+    __aicore__ __ubuf__ uint64_t* stage_wqe_ptr(uint32_t wqe_offset = 0) const {
+        return wqe_stages + (static_cast<uint64_t>(stage_idx) * kNumWQEPerStage + wqe_offset) * kNumWQEWords;
+    }
+
+    __aicore__ uint32_t write_at(uint32_t head, uint32_t peer_idx, uint64_t dst_offset, __gm__ const void* src,
+                                 uint32_t num_bytes, WriteOrder order = WriteOrder::Relaxed) {
         assert(peer_idx < kNumRanks and peer_idx != rank_idx);
         assert(head - state->start_head < state->sq_depth - 4);
         const auto& peer = state->peers[peer_idx];
         assert(dst_offset <= peer.size and num_bytes <= peer.size - dst_offset);
-        const auto wqe = wqe_stages + (static_cast<uint64_t>(stage_idx) * kNumWQEPerStage + num_written_wqes) * kNumWQEBBBytes / sizeof(uint64_t);
+        const auto wqe = stage_wqe_ptr(num_written_wqes);
         const uint32_t slot_idx = head & (state->sq_depth - 1);
-        const uint64_t owner = static_cast<uint64_t>((head & state->sq_depth) == 0) << 31;
-        wqe[0] = kWriteHeader | owner | slot_idx;
+        const uint64_t owner = static_cast<uint64_t>((head & state->sq_depth) == 0) << kOwnerBitShift;
+        wqe[0] = kWriteHeader | (static_cast<uint64_t>(order) << kWriteOrderShift) | owner | slot_idx;
         // Words 1..7: token, EID[0..1], token value, destination, byte count, source
         wqe[1] = peer.tp_token;
         wqe[2] = peer.eid[0];
@@ -258,15 +271,19 @@ struct Jetty {
         return head + 1;
     }
 
+    // Mark the last WRITE as strong-ordered + fenced without requesting a CQE.
+    __aicore__ void mark_last_write_strong() {
+        assert(num_written_wqes > 0 and not has_nop);
+        const auto wqe = stage_wqe_ptr(num_written_wqes - 1);
+        wqe[0] = (wqe[0] & ~(kWriteFlagsMask << kWriteOrderShift)) | (kStrongFenced << kWriteOrderShift);
+    }
+
     // Last WRITE fences prior WRITEs and produces the batch CQE itself.
     __aicore__ void checkpoint_last_write(bool strong_order = false) {
         assert(num_written_wqes > 0 and not has_nop);
-        const auto wqe = wqe_stages +
-            (static_cast<uint64_t>(stage_idx) * kNumWQEPerStage + num_written_wqes - 1) *
-            kNumWQEBBBytes / sizeof(uint64_t);
-        wqe[0] |= (4ULL << 16) | (1ULL << 19) | (1ULL << 21);
-        if (strong_order)
-            wqe[0] = (wqe[0] & ~(7ULL << 16)) | (6ULL << 16);
+        const auto wqe = stage_wqe_ptr(num_written_wqes - 1);
+        const uint64_t flags = strong_order ? kStrongFencedCompletion : kFencedCompletion;
+        wqe[0] = (wqe[0] & ~(kWriteFlagsMask << kWriteOrderShift)) | (flags << kWriteOrderShift);
         ++state->completions;
     }
 

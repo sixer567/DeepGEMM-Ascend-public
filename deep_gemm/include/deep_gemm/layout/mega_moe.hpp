@@ -28,8 +28,27 @@ constexpr uint32_t kJettyCacheBytesPerCore = 3200;
 
 // SIMT threads per metadata VF
 constexpr uint32_t kNumDispatchThreads = 512;
+constexpr uint32_t kDispatchSimtThreads = 256;
+constexpr uint32_t kDispatchSqReserve = 6;
 constexpr uint32_t kDispatchChunkRows = 16;
 constexpr uint32_t kDispatchRowsMask = (1u << 24) - 1;
+
+// Compile-time A/B switches for Dispatch transport and arrival protocol:
+// - FAST_WQE=1: Zero-Copy X + packed SF + SIMT batch WQE + two-phase pre-issue
+// - FIRST_MTE=1: First warm chunk via MTE3 (NOTALLOC_CLEAN + DSB_DDR + same 8B ready slot)
+// - ARRIVAL_SO=1: Per-chunk 8B SO WRITE arrival (receiver is transport-agnostic)
+#ifndef DEEP_GEMM_DISPATCH_FAST_WQE
+#define DEEP_GEMM_DISPATCH_FAST_WQE 1
+#endif
+#ifndef DEEP_GEMM_DISPATCH_FIRST_MTE
+#define DEEP_GEMM_DISPATCH_FIRST_MTE 0
+#endif
+#ifndef DEEP_GEMM_DISPATCH_ARRIVAL_SO
+#define DEEP_GEMM_DISPATCH_ARRIVAL_SO 1
+#endif
+constexpr bool kDispatchFastWqe = DEEP_GEMM_DISPATCH_FAST_WQE != 0;
+constexpr bool kDispatchFirstMte = DEEP_GEMM_DISPATCH_FIRST_MTE != 0;
+constexpr bool kDispatchArrivalSo = DEEP_GEMM_DISPATCH_ARRIVAL_SO != 0;
 __aicore__ constexpr uint32_t dispatch_send_lanes(uint32_t ranks, bool consumer_order) {
     return consumer_order and ranks < kNumAICores ? kNumAICores / ranks : 1;
 }
@@ -75,6 +94,19 @@ __aicore__ constexpr uint32_t dispatch_token_units(uint32_t hidden) {
 }
 __aicore__ constexpr uint32_t dispatch_token_bytes(uint32_t hidden) {
     return dispatch_token_units(hidden) * kDispatchUnitBytes;
+}
+// Zero-Copy X + contiguous SF chunk layout (fits within the same 512B-aligned packet span).
+__aicore__ constexpr uint32_t dispatch_zc_sf_stride(uint32_t hidden) {
+    return aligned(static_cast<uint32_t>(hidden / MX_SF_DIVISOR * sizeof(int16_t)), kDataBlockBytes);
+}
+__aicore__ constexpr uint32_t dispatch_zc_sf_offset(uint32_t hidden) {
+    return aligned(kDispatchChunkRows * hidden, static_cast<uint32_t>(kNumBufferAlignmentBytes));
+}
+__aicore__ constexpr uint32_t dispatch_zc_packet_bytes(uint32_t hidden) {
+    return dispatch_zc_sf_offset(hidden) + kDispatchChunkRows * dispatch_zc_sf_stride(hidden);
+}
+__aicore__ constexpr uint32_t dispatch_chunk_wqe_count(uint32_t rows) {
+    return rows + 2u;  // rows Zero-Copy X WRITEs + 1 packed SF WRITE + 1 8B SO ready WRITE
 }
 __aicore__ constexpr uint32_t dispatch_payload_offset(uint32_t raw_offset) {
     return raw_offset / kDispatchPayloadBytes * kDispatchUnitBytes + raw_offset % kDispatchPayloadBytes;
@@ -466,6 +498,9 @@ public:
     // One immutable directory bank per live metadata epoch. Root-sized across views.
     Buffer<uint32_t> dispatch_inbox_packet_prefix{
         dispatch_next_offset, dispatch_urma_write ? 2u * dispatch_storage.experts : 0u, dispatch_urma_write ? kL2SectorBytes : 1};
+    // Per-chunk 8B arrival slot (128B L2 sector per packet; transport-agnostic for URMA SO & MTE).
+    Buffer<uint64_t, kL2SectorBytes> dispatch_chunk_ready{
+        dispatch_next_offset, dispatch_urma_write ? dispatch_packet_count : 0u, dispatch_urma_write ? kNumBufferAlignmentBytes : 1};
     Buffer<uint8_t> dispatch_send{
         dispatch_next_offset, dispatch_packet_count * dispatch_packet_bytes, dispatch_urma_write ? kNumBufferAlignmentBytes : 1};
     Buffer<uint8_t> dispatch_inbox{

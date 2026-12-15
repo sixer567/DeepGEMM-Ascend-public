@@ -12,6 +12,11 @@ static void check_layout(const layout::Workspace& workspace) {
     assert(workspace.dispatch_token_stride % 512 == 0);
     assert(encoded_bytes <= workspace.dispatch_token_stride);
     assert(workspace.dispatch_packet_bytes == 16 * workspace.dispatch_token_stride);
+    assert(layout::dispatch_zc_sf_offset(config.hidden) % 512 == 0);
+    assert(layout::dispatch_zc_packet_bytes(config.hidden) <= workspace.dispatch_packet_bytes);
+    assert(workspace.dispatch_chunk_ready.offset % 512 == 0);
+    assert(workspace.dispatch_chunk_ready.offset + workspace.dispatch_packet_count * deep_gemm::kL2SectorBytes <=
+           workspace.dispatch_send.offset);
     for (uint32_t rows = 1; rows <= layout::kDispatchChunkRows; ++rows) {
         for (uint32_t row = 0; row < rows; ++row) {
             const uint64_t token = row * uint64_t{workspace.dispatch_token_stride};
@@ -198,7 +203,10 @@ int main() {
     assert(root.dispatch_inbox.offset == smaller_shape.dispatch_inbox.offset);
     assert(root.dispatch_source_packet_prefix.offset == smaller_shape.dispatch_source_packet_prefix.offset);
     assert(root.dispatch_inbox_packet_prefix.offset == smaller_shape.dispatch_inbox_packet_prefix.offset);
-    assert(root.dispatch_inbox_packet_prefix.offset + 2 * root.dispatch_storage.experts * sizeof(uint32_t) <= root.dispatch_send.offset);
+    assert(root.dispatch_chunk_ready.offset == smaller_shape.dispatch_chunk_ready.offset);
+    assert(root.dispatch_inbox_packet_prefix.offset + 2 * root.dispatch_storage.experts * sizeof(uint32_t) <= root.dispatch_chunk_ready.offset);
+    assert(layout::dispatch_chunk_wqe_count(4) == 6);
+    assert(layout::dispatch_chunk_wqe_count(layout::kDispatchChunkRows) == layout::kDispatchChunkRows + 2);
     check_metadata_owner_ranges(8, 16);
     assert(disabled.dispatch_packet_count == 0);
     // The disabled path reserves no Dispatch storage.
