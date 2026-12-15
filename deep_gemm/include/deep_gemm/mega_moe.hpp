@@ -1925,12 +1925,32 @@ __aicore__ inline void aiv1_epilogue_comm(__gm__ uint8_t* buffer, __gm__ rmsnorm
         if constexpr (kWorkspace.dispatch_urma_write) {
             constexpr uint32_t experts_per_rank = kConfig.num_experts / kConfig.num_ranks;
             bool fast_progressed = false;
+            constexpr uint32_t kMaxPendingReady = kCombineWqeRows / layout::dispatch_chunk_wqe_count(1);
+            struct PendingReady {
+                uint32_t peer;
+                uint64_t remote_offset;
+                __gm__ uint64_t* src;
+            };
+            PendingReady pending_ready[kMaxPendingReady];
+            uint32_t num_pending_ready = 0;
+            bool batch_used_vf = false;
             const auto flush_dispatch_batch = [&]() __aicore__ {
-                if (jetty.num_written_wqes == 0)
+                if (num_pending_ready == 0)
                     return;
-                notify<PIPE_V, PIPE_S>(kMetadataDone);
-                wait<PIPE_V, PIPE_S>(kMetadataDone);
-                asc_sync_data_barrier(DSB_UB);
+                if (batch_used_vf) {
+                    notify<PIPE_V, PIPE_S>(kMetadataDone);
+                    wait<PIPE_V, PIPE_S>(kMetadataDone);
+                    batch_used_vf = false;
+                }
+                for (uint32_t i = 0; i < num_pending_ready; ++i) {
+                    jetty_state->head = jetty.write_at(jetty_state->head, pending_ready[i].peer,
+                        pending_ready[i].remote_offset, pending_ready[i].src, sizeof(uint64_t));
+                    if (i == num_pending_ready - 1)
+                        jetty.checkpoint_last_write(true);
+                    else if (i == 0)
+                        jetty.mark_last_write_strong();
+                }
+                num_pending_ready = 0;
                 jetty.flush_stage();
                 wait_for_stores();
                 jetty.commit();
@@ -2101,10 +2121,11 @@ __aicore__ inline void aiv1_epilogue_comm(__gm__ uint8_t* buffer, __gm__ rmsnorm
                         dispatch_trace_started = false;
                         continue;
                     }
-                    // Fast URMA path: SIMT batch WQE (Zero-Copy X + packed SF + 8B SO WRITE), batched across chunks.
+                    // Fast URMA path: data-first Zero-Copy X + SF WQEs, single batch FENCE + 8B ready burst.
                     const uint32_t needed_wqes = layout::dispatch_chunk_wqe_count(count);
-                    if (jetty.num_written_wqes + needed_wqes > kCombineWqeRows or
-                        jetty_state->head - jetty_state->start_head + needed_wqes + layout::kDispatchSqReserve >= jetty_state->sq_depth or
+                    if (num_pending_ready == kMaxPendingReady or
+                        jetty.num_written_wqes + num_pending_ready + needed_wqes > kCombineWqeRows or
+                        jetty_state->head - jetty_state->start_head + num_pending_ready + needed_wqes + layout::kDispatchSqReserve >= jetty_state->sq_depth or
                         jetty_state->completions - jetty_state->completed + 1 >= jetty_state->cq_depth) {
                         flush_dispatch_batch();
                         if (jetty_state->head - jetty_state->start_head + needed_wqes + layout::kDispatchSqReserve >= jetty_state->sq_depth or
@@ -2121,19 +2142,27 @@ __aicore__ inline void aiv1_epilogue_comm(__gm__ uint8_t* buffer, __gm__ rmsnorm
                     const uint64_t remote_ready_offset = kWorkspace.dispatch_chunk_ready.offset + remote_packet * kL2SectorBytes;
                     const auto x_base = kWorkspace.input.acts.data.get_ptr(buffer);
                     const auto sf_base = kWorkspace.input.acts.sf.get_ptr(buffer);
-                    asc_vf_call<vf_pack_dispatch_sf<kWorkspace>>(
-                        dim3(layout::kDispatchSimtThreads, 1, 1), sf_base, routes, sf_dst, count);
-                    for (uint32_t r = 0; r < count; ++r) {
-                        const uint32_t token = asc_load_dev(routes + r) / kConfig.num_topk;
+                    if (count == 1) {
+                        const uint32_t token = asc_load_dev(routes) / kConfig.num_topk;
                         jetty_state->head = jetty.write_at(jetty_state->head, peer,
-                            remote_x_offset + uint64_t{r} * kConfig.hidden,
-                            x_base + uint64_t{token} * kConfig.hidden, kConfig.hidden);
+                            remote_x_offset, x_base + uint64_t{token} * kConfig.hidden, kConfig.hidden);
+                        jetty_state->head = jetty.write_at(jetty_state->head, peer,
+                            remote_sf_offset, sf_base + uint64_t{token} * kConfig.num_input_sf_pairs,
+                            kConfig.num_input_sf_pairs * sizeof(int16_t));
+                    } else {
+                        asc_vf_call<vf_pack_dispatch_sf<kWorkspace>>(
+                            dim3(layout::kDispatchSimtThreads, 1, 1), sf_base, routes, sf_dst, count);
+                        batch_used_vf = true;
+                        for (uint32_t r = 0; r < count; ++r) {
+                            const uint32_t token = asc_load_dev(routes + r) / kConfig.num_topk;
+                            jetty_state->head = jetty.write_at(jetty_state->head, peer,
+                                remote_x_offset + uint64_t{r} * kConfig.hidden,
+                                x_base + uint64_t{token} * kConfig.hidden, kConfig.hidden);
+                        }
+                        jetty_state->head = jetty.write_at(jetty_state->head, peer,
+                            remote_sf_offset, sf_dst, uint64_t{count} * layout::dispatch_zc_sf_stride(kConfig.hidden));
                     }
-                    jetty_state->head = jetty.write_at(jetty_state->head, peer,
-                        remote_sf_offset, sf_dst, uint64_t{count} * layout::dispatch_zc_sf_stride(kConfig.hidden));
-                    jetty_state->head = jetty.write_at(jetty_state->head, peer,
-                        remote_ready_offset, ready_src, sizeof(uint64_t));
-                    jetty.checkpoint_last_write(true);
+                    pending_ready[num_pending_ready++] = {peer, remote_ready_offset, ready_src};
                     if constexpr (kTimer)
                         timer.finish_send(AIV_DISPATCH_PACK, dispatch_pack_trace, dispatch_expert, chunk, peer, count, mte_prefix);
                     fast_progressed = true;
