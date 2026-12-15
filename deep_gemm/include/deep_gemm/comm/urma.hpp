@@ -146,6 +146,7 @@ struct Jetty {
             state->head = state->committed_head = state->start_head = static_cast<uint32_t>(packed_head);
             state->completions = static_cast<uint32_t>(packed_head >> 32);
             state->completed = asc_load_dev(reinterpret_cast<__gm__ uint32_t*>(state->cq_tail));
+            asc_sync_data_barrier(DSB_UB);
             return;
         }
         state->cached_channels = 0;

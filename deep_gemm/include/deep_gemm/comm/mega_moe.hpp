@@ -31,8 +31,8 @@ __simt_callee__ __aicore__ constexpr uint32_t get_src_m_stride(uint32_t num_toke
 // The predicate may advance work; true means the wait is complete
 template <typename pred_t, typename print_timeout_t>
 __aicore__ __forceinline__ void wait_until(const pred_t& pred, const print_timeout_t& print_timeout) {
-    // 60 seconds at 1 GHz on Ascend 950DT
-    constexpr uint64_t kNumTimeoutCycles = 60ull * 1'000'000'000;
+    // Temporarily 5s for fast timeout diagnostics before 55s driver watchdog
+    constexpr uint64_t kNumTimeoutCycles = 5ull * 1'000'000'000;
     const auto start_cycle = static_cast<uint64_t>(asc_get_system_cycle());
     while (not pred()) {
         if (static_cast<uint64_t>(asc_get_system_cycle()) - start_cycle >= kNumTimeoutCycles) {

@@ -2726,7 +2726,7 @@ __aicore__ inline void aiv1_epilogue_comm(__gm__ uint8_t* buffer, __gm__ rmsnorm
             } else if (dispatch_expert < kConfig.num_experts) {
                 // Blast all remaining Dispatch WQEs before entering pull; yield only to keep shared GEMM1 FIX credits flowing.
                 if constexpr (kHasSharedExperts) {
-                    if (epi.phase == sched::BlockPhase::kSharedLinear1 and
+                    if ((epi.phase == sched::BlockPhase::kNone or epi.phase == sched::BlockPhase::kSharedLinear1) and
                         asc_load_dev(num_issued_gemms_ptr) > epi.num_completed_gemms)
                         advance_epilogue(false);
                 }
