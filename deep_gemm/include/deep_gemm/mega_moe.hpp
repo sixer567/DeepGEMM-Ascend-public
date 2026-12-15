@@ -2843,7 +2843,7 @@ void pack_batch(__gm__ uint8_t* buffer, __ubuf__ Batch* work, __ubuf__ uint32_t*
                 next[cursor] = after;
             pending += asc_reduce_add(uint32_t(active && after < chunks));
             used += asc_reduce_add(uint32_t(take));
-            bytes += asc_shfl(sum, kWarp - 1);
+            bytes += asc_reduce_add(take ? len : 0u);
         }
         if (!lane) {
             work->count = used;
