@@ -2835,7 +2835,16 @@ __aicore__ inline void aiv1_epilogue_comm(__gm__ uint8_t* buffer, __gm__ rmsnorm
                 close_sched_poll();
         }
         return false;
-    }, [&]() __aicore__ { comm::print_local_timeout(rank_idx); });
+    }, [&]() __aicore__ {
+#if DEEP_GEMM_COMBINE_URMA
+        __asc_aicore::printf("AIV1 timeout: rank=%u core=%u pref=%u dexp=%u pull_blk=%u/%u meta=%u head=%u comp=%u/%u epi=%u\n",
+            rank_idx, core_idx, static_cast<uint32_t>(dispatch_prefix_phase), dispatch_expert,
+            pull.pool_block_idx, num_routed_m_blocks, static_cast<uint32_t>(metadata_ready),
+            jetty_state->head, jetty_state->completed, jetty_state->completions, static_cast<uint32_t>(epi.phase));
+#else
+        comm::print_local_timeout(rank_idx);
+#endif
+    });
 #if DEEP_GEMM_COMBINE_URMA
     submit_urma(true);
     wait<PIPE_MTE3, PIPE_S>(kCombineWqeDone);
