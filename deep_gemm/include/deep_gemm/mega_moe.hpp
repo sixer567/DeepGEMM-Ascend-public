@@ -2093,6 +2093,8 @@ __aicore__ inline void aiv1_epilogue_comm(__gm__ uint8_t* buffer, __gm__ rmsnorm
                         wait_for_stores();
                         asc_sync_data_barrier(DSB_DDR);
                         asc_store_dev(kWorkspace.dispatch_chunk_ready.get_ptr(peer_base, remote_packet), current_epoch);
+                        if constexpr (kTimer)
+                            timer.finish_send(AIV_DISPATCH_PACK, dispatch_pack_trace, dispatch_expert, chunk, peer, count, true);
                         next_expert();
                         dispatch_row = 0;
                         dispatch_row_initialized = false;
@@ -2132,6 +2134,8 @@ __aicore__ inline void aiv1_epilogue_comm(__gm__ uint8_t* buffer, __gm__ rmsnorm
                     jetty_state->head = jetty.write_at(jetty_state->head, peer,
                         remote_ready_offset, ready_src, sizeof(uint64_t));
                     jetty.checkpoint_last_write(true);
+                    if constexpr (kTimer)
+                        timer.finish_send(AIV_DISPATCH_PACK, dispatch_pack_trace, dispatch_expert, chunk, peer, count, mte_prefix);
                     fast_progressed = true;
                     if (mte_prefix) {
                         next_expert();
