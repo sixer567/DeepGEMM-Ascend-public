@@ -1371,7 +1371,7 @@ void vf_build_dispatch_chunk_wqes(__gm__ uint8_t* buffer,
                                   uint64_t remote_x_offset, uint64_t remote_sf_offset, uint64_t remote_ready_offset,
                                   uint32_t count) {
     constexpr auto& kConfig = kWorkspace.config;
-    constexpr uint32_t kWarp = kNumThreadsPerWarp;
+    constexpr uint32_t kWarp = comm::kNumThreadsPerWarp;
     constexpr uint32_t kNumWarps = layout::kDispatchSimtThreads / kWarp;
     constexpr uint32_t kSfBytes = kConfig.num_input_sf_pairs * sizeof(int16_t);
     constexpr uint32_t kSfStride = layout::dispatch_zc_sf_stride(kConfig.hidden);
