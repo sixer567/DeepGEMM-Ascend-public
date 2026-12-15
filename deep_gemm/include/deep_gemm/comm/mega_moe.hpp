@@ -316,7 +316,7 @@ void build_metadata(__gm__ uint8_t* buffer, uint32_t num_tokens, uint32_t rank_i
             // AIV1 packs the remote route and weight with SF. Keep local direct pulls unchanged.
             bool in_packet = false;
             if constexpr (kWorkspace.dispatch_urma_write and layout::kDispatchBatch)
-                in_packet = asc_ldcg(peer_channels + dst_rank_idx) != 0;
+                in_packet = asc_ldcg(const_cast<__gm__ uint64_t*>(peer_channels + dst_rank_idx)) != 0;
 #if !DEEP_GEMM_PACKED_COMBINE
             if (in_packet)
                 continue;
