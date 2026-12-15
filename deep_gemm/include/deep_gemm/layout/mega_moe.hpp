@@ -97,10 +97,13 @@ __aicore__ constexpr uint32_t dispatch_token_bytes(uint32_t hidden) {
 }
 // Zero-Copy X + contiguous SF chunk layout (fits within the same 512B-aligned packet span).
 __aicore__ constexpr uint32_t dispatch_zc_sf_stride(uint32_t hidden) {
-    return aligned(static_cast<uint32_t>(hidden / MX_SF_DIVISOR * sizeof(int16_t)), kDataBlockBytes);
+    const uint32_t raw = hidden / MX_SF_DIVISOR * sizeof(int16_t);
+    return (raw + kDataBlockBytes - 1) / kDataBlockBytes * kDataBlockBytes;
 }
 __aicore__ constexpr uint32_t dispatch_zc_sf_offset(uint32_t hidden) {
-    return aligned(kDispatchChunkRows * hidden, static_cast<uint32_t>(kNumBufferAlignmentBytes));
+    const uint32_t x_bytes = kDispatchChunkRows * hidden;
+    const uint32_t align = static_cast<uint32_t>(kNumBufferAlignmentBytes);
+    return (x_bytes + align - 1) / align * align;
 }
 __aicore__ constexpr uint32_t dispatch_zc_packet_bytes(uint32_t hidden) {
     return dispatch_zc_sf_offset(hidden) + kDispatchChunkRows * dispatch_zc_sf_stride(hidden);
