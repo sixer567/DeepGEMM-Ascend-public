@@ -1914,6 +1914,7 @@ __aicore__ inline void aiv1_epilogue_comm(__gm__ uint8_t* buffer, __gm__ rmsnorm
 
     uint32_t dispatch_expert = kWorkspace.dispatch_urma_write ? core_idx : kConfig.num_experts;
     uint32_t dispatch_row = 0, dispatch_prefix_index = core_idx, dispatch_urma_index = core_idx;
+    uint64_t peer_retired_mask = 0;
     constexpr uint32_t dispatch_lanes = layout::dispatch_send_lanes(kConfig.num_ranks, kPrioritizeFirstPull);
     uint32_t dispatch_packed_rows = 0, dispatch_pack_span = MAX_DYNAMIC_ITER;
     bool dispatch_row_initialized = false;
@@ -1970,10 +1971,10 @@ __aicore__ inline void aiv1_epilogue_comm(__gm__ uint8_t* buffer, __gm__ rmsnorm
             while (true) {
                 if constexpr (kPrioritizeFirstPull) {
                     if (dispatch_prefix_phase) {
-                        const uint32_t peer = dispatch_prefix_index / 2;
-                        uint32_t wanted = dispatch_prefix_index % 2;
+                        const uint32_t peer = dispatch_prefix_index % kConfig.num_ranks;
+                        uint32_t wanted = dispatch_prefix_index / kConfig.num_ranks;
                         dispatch_expert = kConfig.num_experts;
-                        if (peer < kConfig.num_ranks and jetty.has_peer(peer)) {
+                        if (dispatch_prefix_index < 2 * kConfig.num_ranks and jetty.has_peer(peer)) {
                             for (uint32_t e = 0; e < experts_per_rank; ++e) {
                                 const uint32_t expert = peer * experts_per_rank + e;
                                 if (asc_load_dev(kWorkspace.dispatch_source_epoch.get_ptr(buffer, expert)) != current_epoch) {
@@ -2061,13 +2062,18 @@ __aicore__ inline void aiv1_epilogue_comm(__gm__ uint8_t* buffer, __gm__ rmsnorm
                     continue;
                 }
                 const auto peer_base = layout::SymBuffer::map(buffer, peer, ub_offsets.ptr());
-                if (asc_load_dev(&kWorkspace.retired.get_ptr(peer_base)->epoch) < current_epoch - 1) {
-                    if constexpr (kFastWqeMode)
-                        flush_dispatch_batch();
-                    if constexpr (kTimer)
-                        if (dispatch_peer_trace == MAX_DYNAMIC_ITER)
-                            dispatch_peer_trace = timer.begin_send(AIV_DISPATCH_PEER_WAIT);
-                    return false;
+                constexpr uint32_t kPeerRetiredMaskBits = sizeof(peer_retired_mask) * 8;
+                if (peer >= kPeerRetiredMaskBits or ((peer_retired_mask >> peer) & 1ull) == 0) {
+                    if (asc_load_dev(&kWorkspace.retired.get_ptr(peer_base)->epoch) < current_epoch - 1) {
+                        if constexpr (kFastWqeMode)
+                            flush_dispatch_batch();
+                        if constexpr (kTimer)
+                            if (dispatch_peer_trace == MAX_DYNAMIC_ITER)
+                                dispatch_peer_trace = timer.begin_send(AIV_DISPATCH_PEER_WAIT);
+                        return false;
+                    }
+                    if (peer < kPeerRetiredMaskBits)
+                        peer_retired_mask |= (1ull << peer);
                 }
                 const uint32_t count = min(layout::kDispatchChunkRows, total - dispatch_row);
                 const uint32_t chunk = dispatch_row / layout::kDispatchChunkRows;
