@@ -179,6 +179,11 @@ def _decode(raw, rank):
                         raise ValueError(f'rank {rank} core {core}: invalid {family}[{index}] range {start}, {end}')
                     tag = int(raw[SEND_TAG_BASE + core * SEND_TAGS_PER_CORE + event_type * MAX_DYNAMIC_ITER + index])
                     expert, chunk, peer, rows = ((tag >> shift) & 0xffff for shift in (0, 16, 32, 48))
+                    # UINT16_MAX in the expert field denotes a cross-peer SIMT batch.
+                    if expert == 0xffff and family in ('AIV_DISPATCH_PACK', 'AIV_DISPATCH_WRITE_ISSUE'):
+                        args = dict(transport='urma', chunks=chunk, prefix=bool(peer), wqes=rows)
+                        events.append((rank, core, 'AIV1', family, index, start, end, None, None, args))
+                        continue
                     if tag < 0 or rows > 16 or (family in SEND_NAMES[2:] and rows == 0):
                         raise ValueError(f'rank {rank} core {core}: invalid {family}[{index}] send tag {tag}')
                     mte = protocol >= 10 and bool(peer & 0x8000)
@@ -220,7 +225,7 @@ def export_trace(raw, directory, rank=0, clock_alignment=None):
     stem = f'rank{rank:04d}_timer'
     with (directory / f'{stem}.csv').open('w', encoding='utf-8', newline='') as out:
         writer = csv.writer(out)
-        details = ('m_block', 'n_block', 'pass_id', 'rows', 'dispatch_pairs', 'completion', 'expert', 'chunk', 'peer', 'transport')
+        details = ('m_block', 'n_block', 'pass_id', 'rows', 'dispatch_pairs', 'completion', 'expert', 'chunk', 'peer', 'transport', 'chunks', 'prefix', 'wqes')
         writer.writerow(('rank', 'core', 'lane', 'family', 'local_index', 'start_cycle', 'end_cycle',
                          'routed_tile', 'dispatch_rows', 'category', *details))
         for event in events:

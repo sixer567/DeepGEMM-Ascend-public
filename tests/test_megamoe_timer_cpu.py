@@ -252,6 +252,14 @@ class TimerTests(unittest.TestCase):
         combine = by_name['AIV_COMBINE_BLOCK_0']
         self.assertEqual((combine['tid'], combine['args']['pass_id'], combine['args']['completion']), (10, 2, 'CQ+MTE3'))
 
+    def test_dispatch_batch_timing(self):
+        raw = Raw()
+        raw.send(0, 'AIV_DISPATCH_PACK', 1100, 1200, expert=0xffff, peer=1)
+        raw.send(0, 'AIV_DISPATCH_WRITE_ISSUE', 1300, 1400, expert=0xffff, chunk=3, peer=1, rows=54)
+        events = [event for event in timer._decode(raw, 0)[1] if event[3] in timer.SEND_NAMES]
+        self.assertEqual(events[0][-1]['wqes'], 0)
+        self.assertEqual(events[1][-1], dict(transport='urma', chunks=3, prefix=True, wqes=54))
+
     def test_send_phases_export_packet_identity_on_a_separate_track(self):
         raw = Raw()
         raw.send(1, 'AIV_DISPATCH_SEND_INIT', 1000, 1200)

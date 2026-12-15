@@ -13,7 +13,12 @@ static void check_layout(const layout::Workspace& workspace) {
     assert(encoded_bytes <= workspace.dispatch_token_stride);
     assert(workspace.dispatch_packet_bytes == 16 * workspace.dispatch_token_stride);
     assert(layout::dispatch_zc_sf_offset(config.hidden) % 512 == 0);
-    assert(layout::dispatch_zc_packet_bytes(config.hidden) <= workspace.dispatch_packet_bytes);
+    const auto sf = layout::dispatch_zc_sf_offset(workspace.dispatch_storage.hidden);
+    assert(sf + layout::dispatch_sf_meta_bytes(config.hidden, layout::kDispatchChunkRows) <= workspace.dispatch_packet_bytes);
+    for (uint32_t n = 1; n <= layout::kDispatchChunkRows; ++n) {
+        const auto tail = sf + n * layout::dispatch_zc_sf_stride(config.hidden);
+        assert(tail + n * sizeof(uint64_t) == sf + layout::dispatch_sf_meta_bytes(config.hidden, n));
+    }
     assert(workspace.dispatch_chunk_ready.offset % 512 == 0);
     assert(workspace.dispatch_chunk_ready.offset + workspace.dispatch_packet_count * deep_gemm::kL2SectorBytes <=
            workspace.dispatch_send.offset);

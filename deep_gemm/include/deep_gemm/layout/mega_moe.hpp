@@ -49,6 +49,7 @@ constexpr uint32_t kDispatchRowsMask = (1u << 24) - 1;
 constexpr bool kDispatchFastWqe = DEEP_GEMM_DISPATCH_FAST_WQE != 0;
 constexpr bool kDispatchFirstMte = DEEP_GEMM_DISPATCH_FIRST_MTE != 0;
 constexpr bool kDispatchArrivalSo = DEEP_GEMM_DISPATCH_ARRIVAL_SO != 0;
+constexpr bool kDispatchBatch = kDispatchFastWqe and kDispatchArrivalSo and not kDispatchFirstMte;
 __aicore__ constexpr uint32_t dispatch_send_lanes(uint32_t ranks, bool consumer_order) {
     return consumer_order and ranks < kNumAICores ? kNumAICores / ranks : 1;
 }
@@ -105,8 +106,12 @@ __aicore__ constexpr uint32_t dispatch_zc_sf_offset(uint32_t hidden) {
     const uint32_t align = static_cast<uint32_t>(kNumBufferAlignmentBytes);
     return (x_bytes + align - 1) / align * align;
 }
+// One contiguous WRITE carries valid SF rows followed by one route/weight per row.
+__aicore__ constexpr uint32_t dispatch_sf_meta_bytes(uint32_t hidden, uint32_t rows) {
+    return rows * (dispatch_zc_sf_stride(hidden) + sizeof(uint64_t));
+}
 __aicore__ constexpr uint32_t dispatch_zc_packet_bytes(uint32_t hidden) {
-    return dispatch_zc_sf_offset(hidden) + kDispatchChunkRows * dispatch_zc_sf_stride(hidden);
+    return dispatch_zc_sf_offset(hidden) + dispatch_sf_meta_bytes(hidden, kDispatchChunkRows);
 }
 __aicore__ constexpr uint32_t dispatch_chunk_wqe_count(uint32_t rows) {
     return rows + 2u;  // rows Zero-Copy X WRITEs + 1 packed SF WRITE + 1 8B SO ready WRITE
@@ -496,7 +501,8 @@ public:
         dispatch_next_offset, dispatch_urma_write ? dispatch_storage.experts : 0u, dispatch_urma_write ? kL2SectorBytes : 1};
     Buffer<uint32_t> dispatch_source_rows{
         dispatch_next_offset, dispatch_urma_write ? dispatch_storage.experts : 0u, dispatch_urma_write ? kL2SectorBytes : 1};
-    Buffer<uint32_t> dispatch_source_packet_prefix{
+    // The upper word holds the compact Combine return base for the sender only.
+    Buffer<uint64_t> dispatch_source_packet_prefix{
         dispatch_next_offset, dispatch_urma_write ? dispatch_storage.experts : 0u, dispatch_urma_write ? kL2SectorBytes : 1};
     // One immutable directory bank per live metadata epoch. Root-sized across views.
     Buffer<uint32_t> dispatch_inbox_packet_prefix{

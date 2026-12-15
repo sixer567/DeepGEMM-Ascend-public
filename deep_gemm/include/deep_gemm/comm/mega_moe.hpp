@@ -147,7 +147,8 @@ __aicore__ inline uint32_t build_pod_v4_schedule(__gm__ uint8_t* buffer, uint32_
 template <const auto& kWorkspace, bool kLowLatency>
 __simt_vf__ __aicore__ __launch_bounds__(layout::kNumDispatchThreads)
 void build_metadata(__gm__ uint8_t* buffer, uint32_t num_tokens, uint32_t rank_idx, uint32_t core_idx,
-                     __ubuf__ const int64_t* ub_offsets, __gm__ int32_t* cumulative_local_expert_recv_stats) {
+                     __ubuf__ const int64_t* ub_offsets, __gm__ int32_t* cumulative_local_expert_recv_stats,
+                     __gm__ const uint64_t* peer_channels) {
     constexpr auto& kConfig = kWorkspace.config;
     constexpr uint32_t kNumExpertsPerRank = kConfig.num_experts / kConfig.num_ranks;
     constexpr uint32_t kNumCountsPerSector = kL2SectorBytes / sizeof(uint32_t);
@@ -246,6 +247,14 @@ void build_metadata(__gm__ uint8_t* buffer, uint32_t num_tokens, uint32_t rank_i
             if constexpr (not kLowLatency)
                 asc_threadfence();
         }
+#if DEEP_GEMM_PACKED_COMBINE
+        const auto expert_return_base = [&](uint32_t expert) __aicore__ __simt_callee__ {
+            uint32_t base = ub_return_prefix[0];
+            for (uint32_t e = expert_begin; e < expert; ++e)
+                base += ub_expert_send_count[e];
+            return base;
+        };
+#endif
         if constexpr (kWorkspace.dispatch_urma_write) {
             // Publish only this core's completed source routes; receiving counts are independent.
             if (thread_idx < kNumThreadsPerWarp) {
@@ -253,7 +262,12 @@ void build_metadata(__gm__ uint8_t* buffer, uint32_t num_tokens, uint32_t rank_i
                     uint32_t packet_prefix = 0;
                     for (uint32_t previous = layout::dispatch_count_begin(expert, kNumExpertsPerRank); previous < expert; ++previous)
                         packet_prefix += layout::dispatch_chunk_count(ub_expert_send_count[previous]);
-                    asc_stcg(kWorkspace.dispatch_source_packet_prefix.get_ptr(buffer, expert), packet_prefix);
+                    uint64_t source = packet_prefix;
+#if DEEP_GEMM_PACKED_COMBINE
+                    if constexpr (layout::kDispatchBatch)
+                        source |= uint64_t{expert_return_base(expert)} << 32;
+#endif
+                    asc_stcg(kWorkspace.dispatch_source_packet_prefix.get_ptr(buffer, expert), source);
                     const uint32_t chunks = layout::dispatch_chunk_count(ub_expert_send_count[expert]);
                     const uint32_t warm = kConfig.pod_union_sync == layout::PodUnionSync::kOff
                         ? layout::dispatch_warm_chunks(packet_prefix, chunks) : (expert % kNumExpertsPerRank < 2 and chunks > 0);
@@ -297,22 +311,30 @@ void build_metadata(__gm__ uint8_t* buffer, uint32_t num_tokens, uint32_t rank_i
             const auto token_topk_idx_ptr = expert_token_topk_idx + static_cast<uint64_t>(expert_idx) * kConfig.num_src_slots_per_expert;
 
 #if DEEP_GEMM_PACKED_COMBINE
-            uint32_t return_base = ub_return_prefix[0];
-            for (uint32_t e = expert_begin; e < expert_idx; ++e)
-                return_base += ub_expert_send_count[e];
+            const uint32_t return_base = expert_return_base(expert_idx);
+#endif
+            // AIV1 packs the remote route and weight with SF. Keep local direct pulls unchanged.
+            bool in_packet = false;
+            if constexpr (kWorkspace.dispatch_urma_write and layout::kDispatchBatch)
+                in_packet = asc_ldcg(peer_channels + dst_rank_idx) != 0;
+#if !DEEP_GEMM_PACKED_COMBINE
+            if (in_packet)
+                continue;
 #endif
             // Ship route weights with indices to avoid per-route remote Scalar reads
             for (uint32_t slot_idx = lane_idx; slot_idx < num_send_tokens; slot_idx += kNumThreadsPerWarp) {
                 const uint32_t token_topk_idx = token_topk_idx_ptr[slot_idx];
-                const uint32_t weight_bits = *kWorkspace.input.topk_weights.template get_ptr<uint32_t>(buffer, token_topk_idx);
 #if DEEP_GEMM_PACKED_COMBINE
                 const uint32_t return_row = return_base + slot_idx;
                 asc_stcg(kWorkspace.token_dst_metadata.get_ptr(buffer, token_topk_idx),
                          (dst_rank_idx << 24) | return_row);
+                if (in_packet)
+                    continue;
                 const uint32_t route = layout::pack_return_route(token_topk_idx / kConfig.num_topk, return_row);
 #else
                 const uint32_t route = token_topk_idx;
 #endif
+                const uint32_t weight_bits = *kWorkspace.input.topk_weights.template get_ptr<uint32_t>(buffer, token_topk_idx);
                 const auto dst_meta_ptr = kLowLatency
                     ? kWorkspace.fast_src_metadata.get_ptr(remote_base,
                         meta_bank * layout::kFastSrcMetadataBankElems +
