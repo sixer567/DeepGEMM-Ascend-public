@@ -1404,7 +1404,7 @@ __aicore__ inline void aiv1_epilogue_comm(__gm__ uint8_t* buffer, __gm__ rmsnorm
 
     // Progress stays separate; push and early reduction share only the optional stages
     constexpr ub_ptr<uint32_t> ub_progress_delta(1, kNumUBAlignmentBytes / sizeof(uint32_t), aligned(ub_offsets.offset(1), kNumUBAlignmentBytes));
-    constexpr ub_ptr<bfloat16_t> ub_push_token(1, kConfig.hidden, ub_progress_delta.offset(1));
+    constexpr ub_ptr<bfloat16_t> ub_push_token(1, kConfig.hidden, aligned(ub_progress_delta.offset(1), static_cast<uint32_t>(layout::kNumBufferAlignmentBytes)));
     constexpr ub_ptr<uint64_t> ub_ready_sentinel(1, kDataBlockBytes / sizeof(uint64_t), UBSizeBytes - kDataBlockBytes);
     constexpr uint32_t kPushUBEnd = (kLowLatency and not kSentinel) ? ub_ready_sentinel.addr : UBSizeBytes;
     static_assert(ub_push_token.offset(kNumPushStagesWithEarlyReduce) <= kPushUBEnd, "AIV1 push UB overflow");
@@ -2468,7 +2468,7 @@ static_assert(sizeof(PacketObservation) == layout::kPacketTraceFields * sizeof(i
 
 template <const auto& W>
 __simt_callee__ __aicore__ inline bool packet_ready(__gm__ uint8_t* buffer, uint32_t slot, uint32_t count,
-                                                   uint64_t epoch, bool& arrived) {
+                                                   uint64_t epoch, bool& arrived, uint32_t src = 0) {
     using Packet = layout::DispatchPacket<W.config.hidden>;
     constexpr uint32_t warp = comm::kNumThreadsPerWarp;
     const uint32_t lane = threadIdx.x % warp;
@@ -2476,6 +2476,22 @@ __simt_callee__ __aicore__ inline bool packet_ready(__gm__ uint8_t* buffer, uint
     const uint32_t x_units = count * (W.config.hidden / Packet::unit);
     const uint32_t units = x_units + simt::ceil_div(count, Packet::rows);
     const auto tail = reinterpret_cast<__gm__ uint64_t*>(packet + units * Packet::unit) - 1;
+    if constexpr (W.dispatch_storage.arrival == layout::kProbeSo) {
+        if constexpr (W.dispatch_storage.plan == layout::kProbeLegacy) {
+            const uint64_t t = asc_shfl(lane == 0 ? asc_ldcg(tail) : 0ull, 0);
+            const bool ready = asc_shfl(uint32_t(lane == 0 and asc_ldcg(W.dispatch_ready.get_ptr(buffer, slot)) == epoch), 0) != 0;
+            arrived = (t == epoch) or ready;
+            return ready;
+        } else {
+            const uint64_t stamp = asc_shfl(lane == 0 ? asc_ldcg(tail) : 0ull, 0);
+            arrived = (stamp >> 32) == epoch;
+            if (!arrived)
+                return false;
+            const uint64_t committed = asc_shfl(
+                lane == 0 ? asc_ldcg(W.probe_so_commit.get_ptr(buffer, src)) : 0ull, 0);
+            return committed >= stamp;
+        }
+    }
     arrived = asc_shfl(uint32_t(lane == 0 and asc_ldcg(tail) == epoch), 0) != 0;
     if (!arrived)
         return false;
@@ -2544,7 +2560,7 @@ void probe_dispatch(__gm__ uint8_t* buffer, uint32_t core, uint32_t rank, uint64
             if (done or finish)
                 continue;
             bool arrived;
-            const bool ready = packet_ready<W>(buffer, slot, count, epoch, arrived);
+            const bool ready = packet_ready<W>(buffer, slot, count, epoch, arrived, src);
             if (lane == 0) {
                 if constexpr (Trace) {
                     if (fresh) {
@@ -2651,7 +2667,7 @@ __aicore__ inline void dispatch_probe(__gm__ uint8_t* buffer, uint32_t rank, uin
         const uint32_t final_head = jetty.stage_head + jetty.num_written_wqes;
         // Both producers must finish before ringing. Do not serialize the individual VFs.
         notify<PIPE_V, PIPE_S>(kMetadataDone);
-        jetty.checkpoint_last_write();
+        jetty.checkpoint_last_write(W.dispatch_storage.arrival == layout::kProbeSo);
         jetty.flush_stage();
         notify<PIPE_MTE3, PIPE_S>(kCommDone);
         wait<PIPE_V, PIPE_S>(kMetadataDone);
@@ -2696,8 +2712,14 @@ __aicore__ inline void dispatch_probe(__gm__ uint8_t* buffer, uint32_t rank, uin
             if (!jetty.num_written_wqes)
                 jetty.begin_stage(state.head);
             // TileXR dispatch uses flag 0 for the body and one fenced completion at the tail.
-            const uint32_t next_head = jetty.write_at(jetty.stage_head + jetty.num_written_wqes, peer,
+            uint32_t next_head = jetty.write_at(jetty.stage_head + jetty.num_written_wqes, peer,
                 W.dispatch_inbox.offset + dst * W.dispatch_packet_bytes, packet, bytes, urma::WriteOrder::Normal);
+            if constexpr (W.dispatch_storage.arrival == layout::kProbeSo) {
+                next_head = jetty.write_at(jetty.stage_head + jetty.num_written_wqes, peer,
+                    W.dispatch_ready.offset + uint64_t{dst} * kL2SectorBytes,
+                    packet + bytes - sizeof(uint64_t), sizeof(uint64_t), urma::WriteOrder::Normal);
+                jetty.mark_last_write_strong();
+            }
             batch_bytes += bytes;
             if constexpr (Trace) {
                 auto& t = issues[issued++];
@@ -2710,10 +2732,11 @@ __aicore__ inline void dispatch_probe(__gm__ uint8_t* buffer, uint32_t rank, uin
             }
             // Leave the same SQ reserve as the shared Dispatch/Combine path.
             constexpr uint32_t sq_reserve = 6;
-            const bool credit = next_head - state.start_head + sq_reserve >= state.sq_depth or
+            constexpr uint32_t wqes_per_pkt = W.dispatch_storage.arrival == layout::kProbeSo ? 2u : 1u;
+            const bool credit = next_head - state.start_head + sq_reserve + wqes_per_pkt >= state.sq_depth or
                                 state.completions - state.completed + 1 >= state.cq_depth;
             if (DbBytes == 1 or (DbBytes and (expert == 0 or batch_bytes >= DbBytes)) or
-                jetty.num_written_wqes == kCombineWqeRows or credit)
+                jetty.num_written_wqes + wqes_per_pkt > kCombineWqeRows or credit)
                 submit();
             if (credit) {
                 comm::wait_until([&]() __aicore__ { return jetty.poll() == state.completions; },
@@ -2760,11 +2783,12 @@ __simt_callee__ __aicore__ inline uint32_t peer_for(uint32_t rank, uint32_t step
 
 struct Job {
     uint32_t peer, slot, destination, row, count, bytes;
+    uint32_t wqe_pos, emit_so;
 };
 
 struct Batch {
     Job jobs[kBatch];
-    uint32_t count, more;
+    uint32_t count, more, wqe_count;
 };
 
 // Each lane selects a different (expert, peer). Compact ready work by WQE
@@ -2852,16 +2876,45 @@ void pack_batch(__gm__ uint8_t* buffer, __ubuf__ Batch* work, __ubuf__ uint32_t*
     }
     asc_syncthreads();
     const uint32_t size = work->count;
+    if constexpr (opt.arrival == layout::kProbeSo) {
+        if (i == 0) {
+            bool emit_so = false;
+            if (lane < size) {
+                const uint32_t p = jobs[lane].peer;
+                emit_so = true;
+                for (uint32_t k = lane + 1; k < size; ++k)
+                    if (jobs[k].peer == p)
+                        emit_so = false;
+            }
+            uint32_t wqes_for_lane = lane < size ? 1u + uint32_t(emit_so) : 0u;
+            uint32_t prefix = wqes_for_lane;
+            #pragma unroll
+            for (uint32_t delta = 1; delta < kWarp; delta *= 2) {
+                const uint32_t dp = asc_shfl_up(prefix, delta);
+                if (lane >= delta)
+                    prefix += dp;
+            }
+            if (lane < size) {
+                jobs[lane].wqe_pos = prefix - wqes_for_lane;
+                jobs[lane].emit_so = uint32_t(emit_so);
+            }
+            if (!lane)
+                work->wqe_count = asc_shfl(prefix, kWarp - 1);
+        }
+        asc_syncthreads();
+    }
+    const uint32_t total_wqes = opt.arrival == layout::kProbeSo ? work->wqe_count : size;
     if (i < size) {
         const auto& j = jobs[i];
         const auto& peer = state->peers[j.peer];
         const auto packet = W.dispatch_send.get_ptr(buffer, uint64_t{j.slot} * W.dispatch_packet_bytes);
         const auto routes = W.expert_token_topk_idx.get_ptr(buffer,
             uint64_t{j.slot / chunks} * W.config.num_src_slots_per_expert + j.row);
-        const uint32_t h = head + i;
         const uint32_t depth = state->sq_depth;
-        const uint64_t flag = i + 1 == size ? urma::kFencedCompletion : 0ULL;
-        auto w = wqes + i * kWords;
+        const uint32_t wqe_idx = opt.arrival == layout::kProbeSo ? j.wqe_pos : i;
+        const uint32_t h = head + wqe_idx;
+        const uint64_t flag = (opt.arrival == layout::kProbeDataAsFlag and i + 1 == size) ? urma::kFencedCompletion : 0ULL;
+        auto w = wqes + wqe_idx * kWords;
         if (lane == 0)
             w[0] = urma::kWriteHeader | (flag << 16) | (uint64_t{(h & depth) == 0} << 31) | (h & (depth - 1));
         if (lane == 1) w[1] = peer.tp_token;
@@ -2870,6 +2923,22 @@ void pack_batch(__gm__ uint8_t* buffer, __ubuf__ Batch* work, __ubuf__ uint32_t*
         if (lane == 5) w[5] = peer.base + W.dispatch_inbox.offset + uint64_t{j.destination} * W.dispatch_packet_bytes;
         if (lane == 6) w[6] = j.bytes;
         if (lane == 7) w[7] = reinterpret_cast<uint64_t>(packet);
+        if constexpr (opt.arrival == layout::kProbeSo) {
+            if (j.emit_so) {
+                const uint32_t so_idx = wqe_idx + 1;
+                const uint32_t sh = head + so_idx;
+                const uint64_t so_flag = so_idx + 1 == total_wqes ? urma::kStrongFencedCompletion : urma::kStrongFenced;
+                auto sw = wqes + so_idx * kWords;
+                if (lane == 0)
+                    sw[0] = urma::kWriteHeader | (so_flag << 16) | (uint64_t{(sh & depth) == 0} << 31) | (sh & (depth - 1));
+                if (lane == 1) sw[1] = peer.tp_token;
+                if (lane == 2 or lane == 3) sw[lane] = peer.eid[lane - 2];
+                if (lane == 4) sw[4] = peer.token_value;
+                if (lane == 5) sw[5] = peer.base + W.probe_so_commit.offset + uint64_t{rank} * kL2SectorBytes;
+                if (lane == 6) sw[6] = sizeof(uint64_t);
+                if (lane == 7) sw[7] = reinterpret_cast<uint64_t>(packet + j.bytes - sizeof(uint64_t));
+            }
+        }
         if constexpr (Trace) {
             if (!lane) {
                 auto t = tx + j.slot * kFields;
@@ -2880,7 +2949,9 @@ void pack_batch(__gm__ uint8_t* buffer, __ubuf__ Batch* work, __ubuf__ uint32_t*
                 t[6] = batch;
             }
         }
-        pack_rows<W, kWarp>(buffer, packet, routes, j.count, epoch, lane);
+        const uint64_t stamp = opt.arrival == layout::kProbeSo
+            ? ((epoch << 32) | static_cast<uint64_t>(batch + 1)) : epoch;
+        pack_rows<W, kWarp>(buffer, packet, routes, j.count, stamp, lane);
     }
     asc_threadfence();
 }
@@ -2897,11 +2968,12 @@ __aicore__ inline void send(__gm__ uint8_t* buffer, uint32_t rank, uint32_t core
     using State = urma::State<c.num_ranks>;
     alignas(64) __ubuf__ uint8_t raw[aligned(sizeof(State), kDataBlockBytes)];
     auto& state = *reinterpret_cast<__ubuf__ State*>(raw);
-    alignas(64) __ubuf__ uint64_t descriptors[kStages * (kBatch + 1) * kWords];
+    constexpr uint32_t kStageWqes = (opt.arrival == layout::kProbeSo ? 2 * kBatch : kBatch) + 1;
+    alignas(64) __ubuf__ uint64_t descriptors[kStages * kStageWqes * kWords];
     alignas(32) __ubuf__ Batch work[1];
     alignas(32) __ubuf__ uint32_t next[(opt.plan == layout::kProbeExpert ? 1 : experts) * peers];
     const auto cache = W.urma_jetty_cache.get_ptr(buffer, uint64_t{core} * layout::kJettyCacheBytesPerCore);
-    urma::Jetty<c.num_ranks, kStages, kBatch + 1, kStageDone> jetty(&state, descriptors, channels, rank, core, cache);
+    urma::Jetty<c.num_ranks, kStages, kStageWqes, kStageDone> jetty(&state, descriptors, channels, rank, core, cache);
     asc_sync_data_barrier(DSB_UB);  // publish scalar-initialized peer templates to SIMT
     const int64_t initialized = Trace ? asc_get_system_cycle() : 0;
     uint32_t batch = 0;
@@ -2936,11 +3008,12 @@ __aicore__ inline void send(__gm__ uint8_t* buffer, uint32_t rank, uint32_t core
             fresh = true;
         comm::wait_until([&]() __aicore__ {
             const uint32_t head = state.head;
-            const uint32_t capacity = min(kBatch, state.sq_depth - (head - state.start_head) - kReserve);
+            const uint32_t avail = state.sq_depth - (head - state.start_head) - kReserve;
+            const uint32_t capacity = min(kBatch, opt.arrival == layout::kProbeSo ? avail / 2u : avail);
             jetty.begin_stage(head);
             const int64_t begin = Trace ? asc_get_system_cycle() : 0;
             asc_vf_call<pack_batch<W, Trace, DbBytes>>(dim3(kThreads, 1, 1), buffer, work, next,
-                fresh, phase, expected, rank, epoch, &state, descriptors + jetty.stage_idx * (kBatch + 1) * kWords,
+                fresh, phase, expected, rank, epoch, &state, descriptors + jetty.stage_idx * kStageWqes * kWords,
                 head, core, batch, capacity, Trace ? timer + W.dispatch_packet_count * kFields : nullptr);
             const int64_t issued = Trace ? asc_get_system_cycle() : 0;
             notify<PIPE_V, PIPE_S>(kMetadataDone);
@@ -2948,7 +3021,8 @@ __aicore__ inline void send(__gm__ uint8_t* buffer, uint32_t rank, uint32_t core
             wait<PIPE_V, PIPE_S>(kMetadataDone);
             fresh = false;
             const uint32_t size = work->count;
-            jetty.num_written_wqes = size;
+            const uint32_t wqe_count = opt.arrival == layout::kProbeSo ? work->wqe_count : size;
+            jetty.num_written_wqes = wqe_count;
             if constexpr (Trace) {
                 start = begin;
                 issue = issued;
@@ -2962,11 +3036,12 @@ __aicore__ inline void send(__gm__ uint8_t* buffer, uint32_t rank, uint32_t core
                 key = work->jobs[0].slot;
                 sq_issue = asc_get_system_cycle();
             }
-            state.head = head + size;
+            state.head = head + wqe_count;
             ++state.completions;
             pending = true;
             ++batch;
-            if (state.head - state.start_head + kReserve >= state.sq_depth or
+            constexpr uint32_t min_headroom = kReserve + (opt.arrival == layout::kProbeSo ? 2u : 0u);
+            if (state.head - state.start_head + min_headroom >= state.sq_depth or
                 state.completions - state.completed + 1 >= state.cq_depth) {
                 ring();
                 comm::wait_until([&]() __aicore__ { return jetty.poll() == state.completions; },
@@ -3020,7 +3095,7 @@ void scan(__gm__ uint8_t* buffer, uint32_t rank, uint32_t rx, uint64_t epoch,
         if (lane == 0)
             r.ready = 0;
         if (finish or (opt.plan == layout::kProbeExpert and e != phase) or
-            (opt.plan == layout::kProbeGroup and uint32_t(pos >= c.num_ranks / 2) != phase))
+            (opt.plan == layout::kProbeGroup and uint32_t(pos >= c.num_ranks / 2 + opt.probe_local_ranks) != phase))
             continue;
         // Load each prefix once. Lanes of this warp reduce the preceding
         // expert block counts in parallel and retain the result in UB.
@@ -3072,7 +3147,7 @@ void scan(__gm__ uint8_t* buffer, uint32_t rank, uint32_t rx, uint64_t epoch,
         const uint32_t count = total - row < limit ? total - row : limit;
         const bool local = src / opt.probe_local_ranks == rank / opt.probe_local_ranks;
         bool arrived = local;
-        const bool ready = local or packet_ready<W>(buffer, slot, count, epoch, arrived);
+        const bool ready = local or packet_ready<W>(buffer, slot, count, epoch, arrived, src);
         if (!lane) {
             if constexpr (Trace) {
                 if (!r.polls) r.first = begin;
@@ -3263,7 +3338,8 @@ template <uint32_t kNumRanks, uint32_t kNumExperts, uint32_t kNumSharedExperts,
           bool kDispatchUrmaWrite = false, uint64_t kDispatchBase = 0,
           uint32_t kDispatchCapacity = 0, uint32_t kDispatchExperts = 0, uint32_t kDispatchHidden = 0,
           uint32_t kProbeLocalRanks = 0, uint32_t kProbeDbBytes = 0, uint32_t kProbePlan = 0,
-          uint32_t kProbeSenders = 8, uint32_t kProbeFirstRows = layout::kDispatchChunkRows>
+          uint32_t kProbeSenders = 8, uint32_t kProbeFirstRows = layout::kDispatchChunkRows,
+          uint32_t kProbeArrival = layout::kProbeDataAsFlag>
 __global__ __mix__(1, 2) void mega_moe_impl(__gm__ rmsnorm_type* output, __gm__ int32_t* cumulative_local_expert_recv_stats,
                                             const layout::Weights weights, uint32_t num_tokens, float activation_clamp,
                                             layout::SymBuffer sym_buffer,
@@ -3277,7 +3353,7 @@ __global__ __mix__(1, 2) void mega_moe_impl(__gm__ rmsnorm_type* output, __gm__ 
          static_cast<layout::PodUnionSync>(kPodUnionSync)},
         kNumMaxProgressBlocks, kDispatchUrmaWrite,
         {kDispatchBase, kDispatchCapacity, kDispatchExperts, kDispatchHidden, kProbeLocalRanks,
-         kProbePlan, kProbeSenders, kProbeFirstRows}};
+         kProbePlan, kProbeSenders, kProbeFirstRows, kProbeArrival}};
     constexpr auto& kConfig = kWorkspace.config;
     static_assert(kWorkspace.num_max_progress_blocks >= kConfig.get_num_max_progress_blocks());
     static_assert(kPodUnionSync == 0 or (kPodUnionSync >= 2 and kPodUnionSync <= 5));

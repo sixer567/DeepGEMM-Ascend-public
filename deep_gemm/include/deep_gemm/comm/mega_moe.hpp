@@ -145,17 +145,15 @@ __aicore__ inline uint32_t build_pod_v4_schedule(__gm__ uint8_t* buffer, uint32_
 }
 
 // Inverse of the probe's per-source rotation. Rank positions are contiguous
-// within the local, cross-group and same-group remote ranges.
+// within the local, cross-group and same-group remote ranges: [local | cross | same].
 template <const auto& W>
 __simt_callee__ __aicore__ inline uint32_t probe_source(uint32_t rank, uint32_t pos) {
     constexpr uint32_t half = W.config.num_ranks / 2, local = W.dispatch_storage.probe_local_ranks;
     constexpr uint32_t hosts = half / local;
-    constexpr bool cross_first = W.dispatch_storage.plan == layout::kProbeGroup;
-    constexpr uint32_t begin = cross_first ? half : 0;
-    if (pos >= begin and pos < begin + local)
-        return rank / local * local + pos - begin;
+    if (pos < local)
+        return rank / local * local + pos;
     if (pos < half + local)
-        return (rank / half ^ 1u) * half + (rank + half - pos + (cross_first ? 0 : local)) % half;
+        return (rank / half ^ 1u) * half + (rank + half - (pos - local)) % half;
     const uint32_t i = pos - half - local;
     return rank / half * half + (rank / local + hosts - 1 - i / local) % hosts * local +
            (rank + local - i % local) % local;
@@ -177,11 +175,15 @@ void build_metadata(__gm__ uint8_t* buffer, uint32_t num_tokens, uint32_t rank_i
 
     alignas(32) __ubuf__ uint64_t ub_meta_bank[4];
     if constexpr (kLowLatency) {
-        if (thread_idx == 0)
-            ub_meta_bank[0] = (asc_ldcg(&kWorkspace.retired.get_ptr(buffer)->epoch) + 1ull) & 1ull;
+        if (thread_idx == 0) {
+            const uint64_t next = asc_ldcg(&kWorkspace.retired.get_ptr(buffer)->epoch) + 1ull;
+            ub_meta_bank[0] = next & 1ull;
+            ub_meta_bank[1] = next;
+        }
         asc_syncthreads();
     }
     const uint64_t meta_bank = kLowLatency ? ub_meta_bank[0] : 0ull;
+    const uint64_t ll_next_epoch = kLowLatency ? ub_meta_bank[1] : 0ull;
 
     if (core_idx < num_metadata_cores) {
         uint64_t next_epoch = 0;
@@ -275,7 +277,7 @@ void build_metadata(__gm__ uint8_t* buffer, uint32_t num_tokens, uint32_t rank_i
                     if (e < expert_end) {
                         const uint32_t n = ub_expert_send_count[e];
                         while (first + published * layout::kDispatchChunkRows <= n) {
-                            asc_stcg(kWorkspace.dispatch_ready.get_ptr(buffer, e * chunks + published), next_epoch);
+                            asc_stcg(kWorkspace.dispatch_ready.get_ptr(buffer, e * chunks + published), ll_next_epoch);
                             ++published;
                         }
                     }
@@ -383,6 +385,45 @@ void build_metadata(__gm__ uint8_t* buffer, uint32_t num_tokens, uint32_t rank_i
 
     if constexpr (kProbe and !kWorkspace.dispatch_storage.plan)
         return;
+    // In probe mode with 2 warps (e.g. EP64), poll all ranks concurrently in one pass.
+    if constexpr (kProbe and kConfig.num_ranks > kNumThreadsPerWarp and kConfig.num_ranks <= 2 * kNumThreadsPerWarp) {
+        const uint32_t lane = thread_idx % kNumThreadsPerWarp;
+        const uint32_t warp_id = thread_idx / kNumThreadsPerWarp;
+        for (uint32_t local_expert_idx = core_idx; local_expert_idx < kNumExpertsPerRank; local_expert_idx += kNumAICores) {
+            const auto src_m_end_ptr = kWorkspace.expert_src_m_end.get_ptr(buffer, local_expert_idx * kConfig.src_m_end_gm_stride);
+            uint32_t prefix = 0;
+            if (warp_id < 2 and thread_idx < kConfig.num_ranks) {
+                const uint32_t source = probe_source<kWorkspace>(rank_idx, thread_idx);
+                const auto recv_count_ptr = reinterpret_cast<__gm__ volatile uint32_t*>(
+                    kWorkspace.expert_recv_count.get_ptr(buffer,
+                        meta_bank * layout::kNumMaxExperts + kConfig.get_expert_recv_idx(source, local_expert_idx)));
+                DG_SIMT_WAIT_UNTIL((prefix = *recv_count_ptr) != 0,
+                    __asc_simt_vf::printf("MegaMoE source count timeout: core=%u expert=%u source=%u\n", core_idx, local_expert_idx, thread_idx));
+                *recv_count_ptr = 0;
+                prefix &= layout::kCountValueMask;
+            }
+            if (warp_id < 2) {
+                #pragma unroll
+                for (uint32_t lane_offset = 1; lane_offset < kNumThreadsPerWarp; lane_offset *= 2) {
+                    const uint32_t previous = asc_shfl_up(prefix, lane_offset);
+                    if (lane >= lane_offset)
+                        prefix += previous;
+                }
+                if (warp_id == 0 and lane == kNumThreadsPerWarp - 1)
+                    ub_meta_bank[2] = prefix;
+            }
+            asc_syncthreads();
+            if (warp_id == 1 and thread_idx < kConfig.num_ranks)
+                prefix += static_cast<uint32_t>(ub_meta_bank[2]);
+            if (warp_id < 2 and thread_idx < kConfig.num_ranks)
+                src_m_end_ptr[thread_idx] = prefix;
+            asc_threadfence();
+            asc_syncthreads();
+            if (thread_idx == 0)
+                asc_stcg(kWorkspace.probe_prefix_epoch.get_ptr(buffer, local_expert_idx), ll_next_epoch);
+        }
+        return;
+    }
     // Retire outgoing counts while the first warp builds incoming prefixes.
     uint32_t num_contributed_m_blocks = 0, contributed_phase0_blocks = 0;
     for (uint32_t local_expert_idx = core_idx; thread_idx < kNumThreadsPerWarp and local_expert_idx < kNumExpertsPerRank; local_expert_idx += kNumAICores) {

@@ -384,6 +384,22 @@ class TimerTests(unittest.TestCase):
         with self.assertRaisesRegex(ValueError, 'invalid .* range'):
             timer.decode(raw)
 
+    def test_probe_sources_group_places_local_and_cross_in_phase0(self):
+        runner_path = Path(__file__).resolve().parents[1] / 'scripts/run_megamoe_ep64.py'
+        spec = importlib.util.spec_from_file_location('probe_sources_runner', runner_path)
+        runner = importlib.util.module_from_spec(spec)
+        spec.loader.exec_module(runner)
+        for plan in ('expert', 'group', 'block'):
+            for dst in (0, 5, 17, 32, 63):
+                sources = runner.probe_sources(dst, 64, 8, plan)
+                self.assertEqual(len(sources), 64)
+                self.assertEqual(len(set(sources)), 64)
+                home = dst // 8 * 8
+                self.assertEqual(sources[:8], list(range(home, home + 8)))
+                other_half = (dst // 32 ^ 1) * 32
+                self.assertTrue(all(other_half <= s < other_half + 32 for s in sources[8:40]))
+                self.assertTrue(all(s // 32 == dst // 32 and s // 8 != dst // 8 for s in sources[40:]))
+
     def test_dispatch_capture_rejects_missing_tile_tag(self):
         raw = Raw()
         raw.event(2, 'AIV_DISPATCH_WAIT', 1600, 1800)

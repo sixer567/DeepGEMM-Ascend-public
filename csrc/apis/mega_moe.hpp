@@ -30,7 +30,8 @@ static layout::Workspace get_workspace(uint32_t num_ranks, uint32_t num_experts,
                                        uint32_t num_max_tokens_per_rank, uint32_t num_topk,
                                        uint32_t hidden, uint32_t intermediate_hidden, uint32_t num_shared_experts,
                                        uint32_t pod_union_sync, bool dispatch_urma_write = false, uint32_t probe_local_ranks = 0,
-                                       uint32_t plan = 0, uint32_t senders = 8, uint32_t first_rows = layout::kDispatchChunkRows) {
+                                       uint32_t plan = 0, uint32_t senders = 8, uint32_t first_rows = layout::kDispatchChunkRows,
+                                       uint32_t arrival = layout::kProbeDataAsFlag) {
     DJ_HOST_ASSERT(num_ranks > 0 and num_ranks < 256);
     const auto union_sync = static_cast<layout::PodUnionSync>(pod_union_sync);
     DJ_HOST_ASSERT(union_sync == layout::PodUnionSync::kOff, "M128/N512 currently supports V0 only");
@@ -49,9 +50,10 @@ static layout::Workspace get_workspace(uint32_t num_ranks, uint32_t num_experts,
     DJ_HOST_ASSERT(!plan or (plan <= layout::kProbeBlock and probe_local_ranks and
                    num_ranks % (2 * probe_local_ranks) == 0 and num_ranks >= kNumAICores and
                    senders > 0 and senders <= kNumAICores and first_rows >= 1 and first_rows <= layout::kDispatchChunkRows));
+    DJ_HOST_ASSERT(arrival <= layout::kProbeSo and (!arrival or probe_local_ranks));
     return layout::Workspace{{num_ranks, num_experts, num_shared_experts, num_max_tokens_per_rank,
                               num_topk, hidden, intermediate_hidden, union_sync}, 0, dispatch_urma_write,
-                              {0, 0, 0, 0, probe_local_ranks, plan, senders, first_rows}};
+                              {0, 0, 0, 0, probe_local_ranks, plan, senders, first_rows, arrival}};
 }
 
 // The root Tensor owns the HCCL lease and peer offsets; data views borrow its memory
@@ -99,6 +101,7 @@ struct SymmBuffer {
             dispatch_storage.plan = storage.plan;
             dispatch_storage.senders = storage.senders;
             dispatch_storage.first_rows = storage.first_rows;
+            dispatch_storage.arrival = storage.arrival;
         }
         DJ_HOST_ASSERT(num_max_progress_blocks == 0 or pod_union_sync == config.pod_union_sync,
                        "POD Union 4x4 mode must match the registered buffer layout");
@@ -144,11 +147,11 @@ static auto get_symm_buffer_size_for_mega_moe(
     uint32_t hidden, uint32_t intermediate_hidden, const std::string& mma_type,
     const std::string& activation, uint32_t num_shared_experts = 0, uint32_t pod_union_sync = 0,
     bool dispatch_urma_write = false, uint32_t probe_local_ranks = 0, uint32_t plan = 0,
-    uint32_t senders = 8, uint32_t first_rows = layout::kDispatchChunkRows) {
+    uint32_t senders = 8, uint32_t first_rows = layout::kDispatchChunkRows, uint32_t arrival = layout::kProbeDataAsFlag) {
     DJ_HOST_ASSERT(mma_type == "fp8xfp4" and activation == "swiglu");
     const auto workspace = get_workspace(num_ranks, num_experts, num_max_tokens_per_rank, num_topk,
                                          hidden, intermediate_hidden, num_shared_experts, pod_union_sync, dispatch_urma_write,
-                                         probe_local_ranks, plan, senders, first_rows);
+                                         probe_local_ranks, plan, senders, first_rows, arrival);
     auto slice_input_buffers = [config = workspace.config, storage = workspace.dispatch_storage](SymmBuffer& handle) {
         const auto workspace = handle.get_workspace(config, storage);
         const auto& buffer = handle.buffer;
@@ -370,7 +373,8 @@ static void register_apis(py::module_& m) {
           py::arg("num_ranks"), py::arg("num_experts"), py::arg("num_max_tokens_per_rank"), py::arg("num_topk"),
           py::arg("hidden"), py::arg("intermediate_hidden"), py::arg("mma_type"), py::arg("activation"),
           py::arg("num_shared_experts") = 0, py::arg("pod_union_sync") = 0, py::arg("dispatch_urma_write") = false, py::arg("probe_local_ranks") = 0,
-          py::arg("probe_plan") = 0, py::arg("probe_senders") = 8, py::arg("probe_first_rows") = layout::kDispatchChunkRows);
+          py::arg("probe_plan") = 0, py::arg("probe_senders") = 8, py::arg("probe_first_rows") = layout::kDispatchChunkRows,
+          py::arg("probe_arrival") = layout::kProbeDataAsFlag);
     m.def("fp8_fp4_mega_moe", &fp8_fp4_mega_moe,
           py::arg("y"), py::arg("l1_weights_tuple"), py::arg("l2_weights_tuple"),
           py::arg("shared_l1_weights_tuple_opt"), py::arg("shared_l2_weights_tuple_opt"),

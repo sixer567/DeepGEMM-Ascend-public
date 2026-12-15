@@ -121,6 +121,7 @@ def launch(args, output, code):
                 test += ['--clock-align', str(args.clock_align), '--clock-align-lead-us', str(args.clock_align_lead_us)]
             if args.probe_db_bytes is not None:
                 test += ['--probe-db-bytes', str(args.probe_db_bytes), '--probe-plan', args.probe_plan,
+                         '--probe-arrival', args.probe_arrival,
                          '--probe-senders', str(args.probe_senders), '--probe-first-rows', str(args.probe_first_rows)]
             if args.measure_timer:
                 test.append('--measure-timer')
@@ -203,7 +204,7 @@ def probe_sources(dst, world, local, plan):
     cross = [(dst // half ^ 1) * half + (dst - i) % half for i in range(half)]
     same = [dst // half * half + (dst // local - h) % (half // local) * local + (dst - i) % local
             for h in range(1, half // local) for i in range(local)]
-    return (cross + own if plan == 'group' else own + cross) + same
+    return own + cross + same
 
 
 def probe_chunks(rows, first, size):
@@ -439,6 +440,7 @@ def main():
     restricted = os.environ.get('MEGAMOE_EP64_RESTRICTED_SSH') == '1'
     parser.add_argument('--probe-db-bytes', type=int, help='Dispatch only. 1 per packet, 0 per expert, N hybrid')
     parser.add_argument('--probe-plan', choices=('legacy', 'expert', 'group', 'block'), default='legacy')
+    parser.add_argument('--probe-arrival', choices=('data-as-flag', 'so'), default='data-as-flag')
     parser.add_argument('--probe-senders', type=int, choices=(8, 16, 32), default=8)
     parser.add_argument('--probe-first-rows', type=int, choices=range(1, 17), default=16)
     args = parser.parse_args()

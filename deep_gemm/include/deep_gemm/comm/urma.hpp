@@ -11,7 +11,9 @@ namespace deep_gemm::urma {
 constexpr uint32_t kNumWQEBBBytes = 64;
 constexpr uint64_t kWriteHeader = 0x0000030030000000ULL;
 enum class WriteOrder : uint64_t { Normal = 0, Relaxed = 1 };
-constexpr uint64_t kFencedCompletion = 0x2d;  // RO | COMP_ORDER | FENCE | COMPLETION
+constexpr uint64_t kFencedCompletion = 0x2d;        // RO | COMP_ORDER | FENCE | COMPLETION
+constexpr uint64_t kStrongFenced = 0x0e;            // SO | COMP_ORDER | FENCE
+constexpr uint64_t kStrongFencedCompletion = 0x2e;  // SO | COMP_ORDER | FENCE | COMPLETION
 constexpr uint64_t kNopHeader = 0x0000110000000000ULL;
 constexpr PipeEvent<PIPE_MTE2, PIPE_S> kJettyCacheLoad{2};
 constexpr PipeEvent<PIPE_MTE3, PIPE_S> kJettyCacheStore{4};
@@ -261,6 +263,15 @@ struct Jetty {
         return head + 1;
     }
 
+    // Mark the last WRITE as strong-ordered + fenced without requesting a CQE.
+    __aicore__ void mark_last_write_strong() {
+        assert(num_written_wqes > 0 and not has_nop);
+        const auto wqe = wqe_stages +
+            (static_cast<uint64_t>(stage_idx) * kNumWQEPerStage + num_written_wqes - 1) *
+            kNumWQEBBBytes / sizeof(uint64_t);
+        wqe[0] = (wqe[0] & ~(0xffULL << 16)) | (kStrongFenced << 16);
+    }
+
     // Last WRITE fences prior WRITEs and produces the batch CQE itself.
     __aicore__ void checkpoint_last_write(bool strong_order = false) {
         assert(num_written_wqes > 0 and not has_nop);
@@ -268,8 +279,7 @@ struct Jetty {
             (static_cast<uint64_t>(stage_idx) * kNumWQEPerStage + num_written_wqes - 1) *
             kNumWQEBBBytes / sizeof(uint64_t);
         // Set the full checkpoint flags independently of the original WRITE order.
-        constexpr uint64_t strong_fenced_completion = 0x2e;
-        const uint64_t flags = strong_order ? strong_fenced_completion : kFencedCompletion;
+        const uint64_t flags = strong_order ? kStrongFencedCompletion : kFencedCompletion;
         wqe[0] = (wqe[0] & ~(0xffULL << 16)) | (flags << 16);
         ++state->completions;
     }

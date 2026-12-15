@@ -38,7 +38,8 @@ class SymmBuffer:
                  *, union_port_ids: Sequence[int] | None = None,
                  union_sync: Literal['v2', 'v3', 'v4', 'v5'] | None = None,
                  dispatch_urma_write: bool | None = None, probe_local_ranks: int = 0,
-                 probe_plan: int = 0, probe_senders: int = 8, probe_first_rows: int = 16):
+                 probe_plan: int = 0, probe_senders: int = 8, probe_first_rows: int = 16,
+                 probe_arrival: int = 0):
         assert mma_type == 'fp8xfp4', 'Ascend MegaMoE currently supports only fp8xfp4'
         assert activation == 'swiglu', 'Ascend MegaMoE currently supports only swiglu'
         self.group = group
@@ -66,7 +67,7 @@ class SymmBuffer:
                 raise ValueError('Dispatch mode must match the base buffer')
             dispatch_urma_write = base.dispatch_urma_write
             probe_local_ranks = base.probe_local_ranks
-            probe_plan, probe_senders, probe_first_rows = base.probe_options
+            probe_plan, probe_senders, probe_first_rows, probe_arrival = base.probe_options
         elif port_ids is not None and union_sync is None:
             sync_mode = 3
         if port_ids is None and sync_mode:
@@ -80,7 +81,7 @@ class SymmBuffer:
         self._union_port_ids = port_ids
         self._union_sync_mode = sync_mode
         self.probe_local_ranks = probe_local_ranks
-        self.probe_options = (probe_plan, probe_senders, probe_first_rows)
+        self.probe_options = (probe_plan, probe_senders, probe_first_rows, probe_arrival)
         self.dispatch_urma_write = bool(dispatch_urma_write or probe_local_ranks)
 
         num_bytes, slice_input_buffers = _C.get_symm_buffer_size_for_mega_moe(

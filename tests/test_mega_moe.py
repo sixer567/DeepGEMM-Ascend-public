@@ -370,6 +370,7 @@ def benchmark(case, skip_baseline_timing=False, low_latency=None, timer=None, sa
 
 
 PROBE_PLANS = ('legacy', 'expert', 'group', 'block')
+PROBE_ARRIVALS = ('data-as-flag', 'so')
 
 
 def capture_packets(case, args, directory, timer):
@@ -381,11 +382,14 @@ def capture_packets(case, args, directory, timer):
     rank, world = buf.group.rank(), buf.group.size()
     offset, stride, slots, chunks, chunk_rows, _, block_m, *output = buf.handle.probe_layout
     inbox = buf.buffer.narrow(0, offset, stride * slots).view(slots, stride)
+    use_so = getattr(args, 'probe_arrival', 'data-as-flag') == 'so'
     # FF is a NaN in E4M3FN. Restrict the data-as-flag test to finite activations.
-    assert torch.isfinite(case.x[0].float()).all().item()
+    if not use_so:
+        assert torch.isfinite(case.x[0].float()).all().item()
     def forward(trace):
-        # The clock-align callback orders inbox reset on all ranks before release.
-        inbox.fill_(-1)
+        # Data-as-Flag re-arms the single inbox before release; SO uses monotonic epoch/batch stamps.
+        if not use_so:
+            inbox.fill_(-1)
         with case.clock_align.launch('packets') as (alignment, before_launch):
             case.run_fused(low_latency=True, timer=timer if trace else None, before_launch=before_launch)
         return alignment
@@ -409,7 +413,8 @@ def capture_packets(case, args, directory, timer):
         active = np.flatnonzero(tx[:, 0])
         keys = tx[active, 2]
         tx[np.ix_(active, [2, 7, 3, 4])] = batches[keys, :4]
-        diagnostics = dict(plan=args.probe_plan, senders=args.probe_senders, first_rows=args.probe_first_rows,
+        diagnostics = dict(plan=args.probe_plan, arrival=args.probe_arrival,
+                           senders=args.probe_senders, first_rows=args.probe_first_rows,
                            expert_stride=capacity // (buf.num_experts // world), frac=frac,
                            batches={int(key): batches[key, :7].tolist() for key in np.unique(keys)},
                            rx_cycles=rx_cycles)
@@ -481,7 +486,8 @@ def test(local_rank, args):
     rank, num_ranks, group = init_dist(local_rank, args.num_processes)
 
     probe_db_bytes = getattr(args, 'probe_db_bytes', None)
-    probe_options = (PROBE_PLANS.index(args.probe_plan), args.probe_senders, args.probe_first_rows) if probe_db_bytes is not None else ()
+    probe_options = (PROBE_PLANS.index(args.probe_plan), args.probe_senders, args.probe_first_rows,
+                     PROBE_ARRIVALS.index(args.probe_arrival)) if probe_db_bytes is not None else ()
 
     def select_policy(config):
         (hidden, intermediate), experts, topk, tokens, shared, _, _ = config
@@ -513,7 +519,8 @@ def test(local_rank, args):
             num_shared_experts=shared, union_sync=union_sync,
             union_port_ids=rank_hosts if union_sync else None,
             **(dict(probe_local_ranks=args.num_processes, probe_plan=probe_options[0],
-                    probe_senders=args.probe_senders, probe_first_rows=args.probe_first_rows) if probe_options else {}))
+                    probe_senders=args.probe_senders, probe_first_rows=args.probe_first_rows,
+                    probe_arrival=probe_options[3]) if probe_options else {}))
         if any(policies[config].combine_urma for config in layout_configs):
             base.prepare_combine_urma(None if num_ranks == 8 and args.num_processes == 8 else rank_hosts)
         bases[union_sync] = base
@@ -689,6 +696,7 @@ if __name__ == '__main__':
     parser.add_argument('--probe-db-bytes', type=int,
                         help='Dispatch only. 1 per packet, 0 per expert, otherwise immediate expert 0 then byte threshold')
     parser.add_argument('--probe-plan', choices=PROBE_PLANS, default='legacy')
+    parser.add_argument('--probe-arrival', choices=PROBE_ARRIVALS, default='data-as-flag')
     parser.add_argument('--probe-senders', type=int, choices=(8, 16, 32), default=8)
     parser.add_argument('--probe-first-rows', type=int, choices=range(1, 17), default=16)
     args = parser.parse_args()

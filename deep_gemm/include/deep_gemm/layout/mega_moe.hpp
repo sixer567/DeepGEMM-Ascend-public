@@ -280,12 +280,14 @@ struct RetiredState {
 };
 
 enum ProbePlan : uint32_t { kProbeLegacy, kProbeExpert, kProbeGroup, kProbeBlock };
+enum ProbeArrival : uint32_t { kProbeDataAsFlag, kProbeSo };
 struct DispatchStorage {
     // Keep the fused packet ABI unchanged when the standalone probe is off.
     uint64_t base = 0;
     uint32_t capacity = 0, experts = 0, hidden = 0;
     uint32_t probe_local_ranks = 0;
     uint32_t plan = kProbeLegacy, senders = kNumAICores / 4, first_rows = kDispatchChunkRows;
+    uint32_t arrival = kProbeDataAsFlag;
 };
 
 // GM workspace layout; all offsets are relative to the allocation base
@@ -430,6 +432,10 @@ public:
     Buffer<uint64_t> probe_meta{dispatch_next_offset, probe_rows, probe_alignment};
     Buffer<uint64_t> probe_prefix_epoch{dispatch_next_offset, dispatch_storage.plan ? dispatch_storage.experts : 0u,
                                         probe_rows ? kL2SectorBytes : 1u};
+    // Per-source SO batch commit stamp (epoch << 32 | batch_seq) for kProbeSo.
+    Buffer<uint64_t, kL2SectorBytes> probe_so_commit{
+        dispatch_next_offset, dispatch_storage.probe_local_ranks ? config.num_ranks : 0u,
+        dispatch_storage.probe_local_ranks ? kL2SectorBytes : 1u};
 
     const uint64_t num_aligned_bytes = aligned(
         next_offset > dispatch_next_offset ? next_offset : dispatch_next_offset, 2 * 1024 * 1024);
@@ -440,7 +446,7 @@ public:
         dispatch_urma_write(dispatch_urma_write),
         dispatch_storage(storage.base ? storage : DispatchStorage{
             next_offset, config.num_max_tokens_per_rank, config.num_experts, config.hidden, storage.probe_local_ranks,
-            storage.plan, storage.senders, storage.first_rows}) {}
+            storage.plan, storage.senders, storage.first_rows, storage.arrival}) {}
 };
 
 } // namespace deep_gemm::mega_moe::layout

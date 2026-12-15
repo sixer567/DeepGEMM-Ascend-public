@@ -55,7 +55,7 @@ static void launch_mega_moe(const MegaMoEArgs& args) {
 #include <deep_gemm/mega_moe.hpp>
 
 static void __instantiate() {{
-    auto p = reinterpret_cast<void*>(&deep_gemm::mega_moe::mega_moe_impl<{}, {}, {}, {}, {}, {}, {}, {}, {}, {}, {}, {}, {}, {}, {}, {}, {}, {}, {}, {}, {}, {}, {}, {}>);
+    auto p = reinterpret_cast<void*>(&deep_gemm::mega_moe::mega_moe_impl<{}, {}, {}, {}, {}, {}, {}, {}, {}, {}, {}, {}, {}, {}, {}, {}, {}, {}, {}, {}, {}, {}, {}, {}, {}>);
 }}
 
 )",
@@ -71,7 +71,8 @@ static void __instantiate() {{
         interleave_nz, workspace.dispatch_urma_write,
         workspace.dispatch_storage.base, workspace.dispatch_storage.capacity,
         workspace.dispatch_storage.experts, workspace.dispatch_storage.hidden, workspace.dispatch_storage.probe_local_ranks,
-        args.probe_db_bytes, workspace.dispatch_storage.plan, workspace.dispatch_storage.senders, workspace.dispatch_storage.first_rows);
+        args.probe_db_bytes, workspace.dispatch_storage.plan, workspace.dispatch_storage.senders, workspace.dispatch_storage.first_rows,
+        workspace.dispatch_storage.arrival);
     deep_jit::ascend::CompilerOptions options;
     // CANN 9.3 的 Hcomm 设备头在 Bisheng C++20 下与系统 libstdc++ 冲突。
     if (args.urma_channels != nullptr)
