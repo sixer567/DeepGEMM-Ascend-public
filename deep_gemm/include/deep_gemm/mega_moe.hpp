@@ -1358,18 +1358,13 @@ constexpr uint32_t kCombineWqeRows = 64;
 #endif
 
 #if DEEP_GEMM_COMBINE_URMA
-// SIMT batch WQE builder: warp-parallel Zero-Copy X WQEs + packed SF + 8B SO ready WRITE.
+// SIMT warp-parallel SF packer: copies compact SF rows in GM while PIPE_S builds WQEs in UB.
 template <const auto& kWorkspace>
-__simt_vf__ __aicore__ LAUNCH_BOUND(layout::kDispatchSimtThreads)
-void vf_build_dispatch_chunk_wqes(__gm__ uint8_t* buffer,
-                                  const __ubuf__ urma::State<kWorkspace.config.num_ranks>* state,
-                                  __ubuf__ uint64_t* wqe_out,
-                                  __gm__ uint32_t* routes,
-                                  __gm__ uint8_t* sf_dst,
-                                  __gm__ uint64_t* ready_src,
-                                  uint32_t head, uint32_t peer_idx,
-                                  uint64_t remote_x_offset, uint64_t remote_sf_offset, uint64_t remote_ready_offset,
-                                  uint32_t count) {
+__simt_vf__ __aicore__ __launch_bounds__(layout::kDispatchSimtThreads)
+void vf_pack_dispatch_sf(__gm__ int16_t* sf_base,
+                         __gm__ uint32_t* routes,
+                         __gm__ uint8_t* sf_dst,
+                         uint32_t count) {
     constexpr auto& kConfig = kWorkspace.config;
     constexpr uint32_t kWarp = comm::kNumThreadsPerWarp;
     constexpr uint32_t kNumWarps = layout::kDispatchSimtThreads / kWarp;
@@ -1380,57 +1375,13 @@ void vf_build_dispatch_chunk_wqes(__gm__ uint8_t* buffer,
 
     const uint32_t warp_idx = threadIdx.x / kWarp;
     const uint32_t lane = threadIdx.x % kWarp;
-    const auto& peer = state->peers[peer_idx];
-    const uint32_t sq_depth = state->sq_depth;
-    const uint32_t sq_mask = sq_depth - 1;
-    const auto x_base = kWorkspace.input.acts.data.get_ptr(buffer);
-    const auto sf_base = kWorkspace.input.acts.sf.get_ptr(buffer);
-
     for (uint32_t r = warp_idx; r < count; r += kNumWarps) {
         uint32_t token = lane == 0 ? asc_ldcg(routes + r) / kConfig.num_topk : 0u;
         token = asc_shfl(token, 0);
-        const uint32_t h = head + r;
-        auto w = wqe_out + uint64_t{r} * urma::kNumWQEWords;
-        if (lane == 0)
-            w[0] = urma::kWriteHeader | (static_cast<uint64_t>(urma::WriteOrder::Relaxed) << urma::kWriteOrderShift) |
-                   (static_cast<uint64_t>((h & sq_depth) == 0) << urma::kOwnerBitShift) | (h & sq_mask);
-        if (lane == 1) w[1] = peer.tp_token;
-        if (lane == 2 or lane == 3) w[lane] = peer.eid[lane - 2];
-        if (lane == 4) w[4] = peer.token_value;
-        if (lane == 5) w[5] = peer.base + remote_x_offset + uint64_t{r} * kConfig.hidden;
-        if (lane == 6) w[6] = kConfig.hidden;
-        if (lane == 7) w[7] = reinterpret_cast<uint64_t>(x_base + uint64_t{token} * kConfig.hidden);
-
         auto src_sf = reinterpret_cast<__gm__ uint64_t*>(sf_base + uint64_t{token} * kConfig.num_input_sf_pairs);
         auto dst_sf = reinterpret_cast<__gm__ uint64_t*>(sf_dst + uint64_t{r} * kSfStride);
         for (uint32_t u = lane; u < kSfU64; u += kWarp)
             asc_stcg(dst_sf + u, asc_ldcg(src_sf + u));
-    }
-
-    if (warp_idx == 0 and lane < urma::kNumWQEWords) {
-        const uint32_t h_sf = head + count;
-        auto w_sf = wqe_out + uint64_t{count} * urma::kNumWQEWords;
-        if (lane == 0)
-            w_sf[0] = urma::kWriteHeader | (static_cast<uint64_t>(urma::WriteOrder::Relaxed) << urma::kWriteOrderShift) |
-                      (static_cast<uint64_t>((h_sf & sq_depth) == 0) << urma::kOwnerBitShift) | (h_sf & sq_mask);
-        if (lane == 1) w_sf[1] = peer.tp_token;
-        if (lane == 2 or lane == 3) w_sf[lane] = peer.eid[lane - 2];
-        if (lane == 4) w_sf[4] = peer.token_value;
-        if (lane == 5) w_sf[5] = peer.base + remote_sf_offset;
-        if (lane == 6) w_sf[6] = uint64_t{count} * kSfStride;
-        if (lane == 7) w_sf[7] = reinterpret_cast<uint64_t>(sf_dst);
-
-        const uint32_t h_so = head + count + 1;
-        auto w_so = wqe_out + uint64_t{count + 1} * urma::kNumWQEWords;
-        if (lane == 0)
-            w_so[0] = urma::kWriteHeader | (urma::kStrongFencedCompletion << urma::kWriteOrderShift) |
-                      (static_cast<uint64_t>((h_so & sq_depth) == 0) << urma::kOwnerBitShift) | (h_so & sq_mask);
-        if (lane == 1) w_so[1] = peer.tp_token;
-        if (lane == 2 or lane == 3) w_so[lane] = peer.eid[lane - 2];
-        if (lane == 4) w_so[4] = peer.token_value;
-        if (lane == 5) w_so[5] = peer.base + remote_ready_offset;
-        if (lane == 6) w_so[6] = sizeof(uint64_t);
-        if (lane == 7) w_so[7] = reinterpret_cast<uint64_t>(ready_src);
     }
     asc_threadfence();
 }
@@ -2166,14 +2117,21 @@ __aicore__ inline void aiv1_epilogue_comm(__gm__ uint8_t* buffer, __gm__ rmsnorm
                     const uint64_t remote_x_offset = kWorkspace.dispatch_inbox.offset + remote_packet * kWorkspace.dispatch_packet_bytes;
                     const uint64_t remote_sf_offset = remote_x_offset + layout::dispatch_zc_sf_offset(kConfig.hidden);
                     const uint64_t remote_ready_offset = kWorkspace.dispatch_chunk_ready.offset + remote_packet * kL2SectorBytes;
-                    asc_vf_call<vf_build_dispatch_chunk_wqes<kWorkspace>>(
-                        dim3(layout::kDispatchSimtThreads, 1, 1),
-                        buffer, jetty_state, jetty.stage_wqe_ptr(jetty.num_written_wqes),
-                        routes, sf_dst, ready_src, jetty_state->head, peer,
-                        remote_x_offset, remote_sf_offset, remote_ready_offset, count);
-                    jetty.num_written_wqes += needed_wqes;
-                    jetty_state->head += needed_wqes;
-                    ++jetty_state->completions;
+                    const auto x_base = kWorkspace.input.acts.data.get_ptr(buffer);
+                    const auto sf_base = kWorkspace.input.acts.sf.get_ptr(buffer);
+                    asc_vf_call<vf_pack_dispatch_sf<kWorkspace>>(
+                        dim3(layout::kDispatchSimtThreads, 1, 1), sf_base, routes, sf_dst, count);
+                    for (uint32_t r = 0; r < count; ++r) {
+                        const uint32_t token = asc_load_dev(routes + r) / kConfig.num_topk;
+                        jetty_state->head = jetty.write_at(jetty_state->head, peer,
+                            remote_x_offset + uint64_t{r} * kConfig.hidden,
+                            x_base + uint64_t{token} * kConfig.hidden, kConfig.hidden);
+                    }
+                    jetty_state->head = jetty.write_at(jetty_state->head, peer,
+                        remote_sf_offset, sf_dst, uint64_t{count} * layout::dispatch_zc_sf_stride(kConfig.hidden));
+                    jetty_state->head = jetty.write_at(jetty_state->head, peer,
+                        remote_ready_offset, ready_src, sizeof(uint64_t));
+                    jetty.checkpoint_last_write(true);
                     fast_progressed = true;
                     if (mte_prefix) {
                         next_expert();
