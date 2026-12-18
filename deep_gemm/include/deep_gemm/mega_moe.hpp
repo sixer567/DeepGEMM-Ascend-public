@@ -683,12 +683,23 @@ __aicore__ inline bool advance_combine_reduce(__gm__ uint8_t* buffer, __gm__ rms
     return true;
 }
 
+template <const auto& kWorkspace>
+__aicore__ __forceinline__ void prefetch_combine_meta(__gm__ uint8_t* buffer, __ubuf__ uint32_t* dst,
+                                                      uint32_t token_idx, uint32_t batch) {
+    constexpr auto& kConfig = kWorkspace.config;
+    constexpr uint32_t kBytes = kConfig.num_topk * sizeof(uint32_t);
+    asc_copy_gm2ub_align(dst, kWorkspace.token_dst_metadata.get_ptr(buffer, token_idx * kConfig.num_topk),
+                         batch, kBytes, 0, 0, false, asc_load_l2_cache_mode::NOTALLOC_KEEP,
+                         static_cast<uint64_t>(kNumAIVs) * kBytes, combine_meta_row_bytes<kWorkspace>());
+    notify<PIPE_MTE2, PIPE_S>(kTokenMetaFull);
+}
+
 struct NoPendingEpilogue {
     __aicore__ __forceinline__ bool operator()() const { return true; }
 };
 
-template <const auto& kWorkspace, bool kLowLatency, bool kRMSNorm, typename rmsnorm_type, bool kTimer,
-          typename epilogue_fn_t = NoPendingEpilogue>
+template <const auto& kWorkspace, bool kLowLatency, bool kRMSNorm, bool kEarlySetup = false,
+          typename rmsnorm_type, bool kTimer, typename epilogue_fn_t = NoPendingEpilogue>
 __aicore__ __forceinline__ void combine_reduce(__gm__ uint8_t* buffer, __gm__ rmsnorm_type* output,
                                                uint32_t num_tokens, uint32_t rank_idx, uint32_t aiv_idx,
                                                uint64_t active_bank, uint32_t prev_tokens,
@@ -711,8 +722,10 @@ __aicore__ __forceinline__ void combine_reduce(__gm__ uint8_t* buffer, __gm__ rm
     constexpr ub_ptr<uint16_t> ub_sentinel_status(1, kSentinelStatusBytes / sizeof(uint16_t), 0);
     constexpr uint32_t kMetaRowBytes = combine_meta_row_bytes<kWorkspace>();
     constexpr uint32_t kTailProbeRowBytes = combine_tail_probe_row_bytes<kWorkspace>();
-    constexpr ub_ptr<uint32_t> ub_token_meta(kCombinePendingWindow, kMetaRowBytes / sizeof(uint32_t), kSentinelHeaderBytes);
-    constexpr ub_ptr<uint8_t> ub_tail_probe(kCombinePendingWindow, kTailProbeRowBytes, ub_token_meta.offset(1));
+    constexpr uint32_t kMetaBytes = kCombinePendingWindow * kMetaRowBytes;
+    constexpr uint32_t kMetaAddr = kEarlySetup ? UBSizeBytes - kMetaBytes : kSentinelHeaderBytes;
+    constexpr ub_ptr<uint32_t> ub_token_meta(kCombinePendingWindow, kMetaRowBytes / sizeof(uint32_t), kMetaAddr);
+    constexpr ub_ptr<uint8_t> ub_tail_probe(kCombinePendingWindow, kTailProbeRowBytes, kSentinelHeaderBytes + kMetaBytes);
     constexpr uint32_t kReduceBaseAddr = kSentinel ? (kRMSNorm ? kSentinelHeaderBytes : combine_sentinel_base_addr<kWorkspace>()) : 0;
     constexpr uint32_t kReduceEndAddr = kSentinel ? UBSizeBytes
                                                   : (kLowLatency and not kRMSNorm ? UBSizeBytes - kDataBlockBytes : UBSizeBytes);
@@ -721,6 +734,8 @@ __aicore__ __forceinline__ void combine_reduce(__gm__ uint8_t* buffer, __gm__ rm
     constexpr uint32_t kPreloadStages = not kLowLatency or kRMSNorm or
         kConfig.num_topk + (kConfig.num_shared_experts > 0) >= 32 or ub_reduce_inputs.shape_n < kConfig.hidden ?
         0 : final_reduce_stages<kWorkspace, kSentinel, rmsnorm_type>();
+
+    static_assert(!kEarlySetup || (kSentinel && kPreloadStages > 0 && ub_reduce_inputs.offset(kPreloadStages) <= kMetaAddr));
 
     if constexpr (kRMSNorm) {
         constexpr uint32_t kWeightBytes = kConfig.hidden * sizeof(rmsnorm_type);
@@ -743,14 +758,11 @@ __aicore__ __forceinline__ void combine_reduce(__gm__ uint8_t* buffer, __gm__ rm
         if constexpr (kPreloadStages > 0) {
             if (reduce.num_remaining_tokens > 0) {
                 const uint32_t batch = min(reduce.num_remaining_tokens, kCombinePendingWindow);
-                notify<PIPE_MTE3, PIPE_MTE2>(kTokenMetaUBEmpty);
-                wait<PIPE_MTE3, PIPE_MTE2>(kTokenMetaUBEmpty);
-                asc_copy_gm2ub_align(ub_token_meta.ptr(),
-                                     kWorkspace.token_dst_metadata.get_ptr(buffer, reduce.token_idx * kConfig.num_topk),
-                                     batch, kConfig.num_topk * sizeof(uint32_t), 0, 0, false,
-                                     asc_load_l2_cache_mode::NOTALLOC_KEEP,
-                                     static_cast<uint64_t>(kNumAIVs) * kConfig.num_topk * sizeof(uint32_t), kMetaRowBytes);
-                notify<PIPE_MTE2, PIPE_S>(kTokenMetaFull);
+                if constexpr (not kEarlySetup) {
+                    notify<PIPE_MTE3, PIPE_MTE2>(kTokenMetaUBEmpty);
+                    wait<PIPE_MTE3, PIPE_MTE2>(kTokenMetaUBEmpty);
+                    prefetch_combine_meta<kWorkspace>(buffer, ub_token_meta.ptr(), reduce.token_idx, batch);
+                }
                 pending.meta_loaded = batch;
                 pending.meta_waiting = true;
             }
@@ -798,7 +810,7 @@ __aicore__ __forceinline__ void combine_reduce(__gm__ uint8_t* buffer, __gm__ rm
                 }
             }
         }
-        if constexpr (not kRMSNorm)
+        if constexpr (not kRMSNorm and not kEarlySetup)
             notify<PIPE_MTE3, PIPE_MTE2, kPreloadStages ? kPreloadStages : kNumReduceStages>(kReduceEmpty);
 
         const uint32_t num_shared_ready_cores = min(ceil_div(num_tokens, BLOCK_M) * kConfig.get_num_linear2_n_blocks(), kNumAICores);
@@ -2437,6 +2449,19 @@ __aicore__ inline void aiv1_epilogue_comm(__gm__ uint8_t* buffer, __gm__ rmsnorm
     }, [&]() __aicore__ { comm::print_local_timeout(rank_idx); });
 #if DEEP_GEMM_COMBINE_URMA
     submit_urma(true);
+    // AIV1 can stage route validity while WQE retirement and shared Linear2 are still pending.
+    // The UB tail is outside both the live Jetty buffers and all final reduce stages.
+    constexpr bool kEarlySetup = kSentinel && !kRMSNorm && !DEEP_GEMM_NATIVE_A4 &&
+        kConfig.num_ranks == 64 && kConfig.num_max_tokens_per_rank <= 128 &&
+        kConfig.hidden == 5120 && kConfig.num_topk == 6 && kConfig.num_shared_experts == 1 &&
+        kConfig.pod_union_sync == layout::PodUnionSync::kOff && std::is_same_v<rmsnorm_type, bfloat16_t>;
+    if constexpr (kEarlySetup) {
+        constexpr uint32_t kMetaAddr = UBSizeBytes - kCombinePendingWindow * combine_meta_row_bytes<kWorkspace>();
+        static_assert(wqe_addr + (kCombineWqeRows + 1) * urma::kNumWQEBBBytes <= kMetaAddr);
+        if (reduce.num_remaining_tokens > 0)
+            prefetch_combine_meta<kWorkspace>(buffer, ub_ptr<uint32_t>(1, 1, kMetaAddr).ptr(), reduce.token_idx,
+                                             min(reduce.num_remaining_tokens, kCombinePendingWindow));
+    }
     wait<PIPE_MTE3, PIPE_S>(kCombineWqeDone);
     const uint32_t num_urma_rows = jetty_state->committed_head - initial_urma_head - num_nop_wqes;
     asc_store_dev(urma_rows + core_idx, num_urma_rows);
@@ -2446,6 +2471,10 @@ __aicore__ inline void aiv1_epilogue_comm(__gm__ uint8_t* buffer, __gm__ rmsnorm
         advance_epilogue(true);
     if (epi.phase == sched::BlockPhase::kNone)
         advance_epilogue(true);
+    // Queue initial stage credits behind the last store, before the scalar drain.
+    // No stage is consumed until DrainState has captured the live Jetty state.
+    if constexpr (kEarlySetup)
+        notify<PIPE_MTE3, PIPE_MTE2, final_reduce_stages<kWorkspace, true, rmsnorm_type>()>(kReduceEmpty);
     // Drain this AIV1's own MTE3 stores (pulls, SwiGLU, local pushes, WQEs) before combine_reduce reuses UB.
     // Final URMA CQE retirement overlaps with combine_reduce via register-resident DrainState and completes before exit.
     const auto drain_trace = timer.begin(AIV_COMBINE_MTE_DRAIN);
@@ -2454,7 +2483,7 @@ __aicore__ inline void aiv1_epilogue_comm(__gm__ uint8_t* buffer, __gm__ rmsnorm
     timer.finish(AIV_COMBINE_MTE_DRAIN, drain_trace);
     uint32_t final_cq_trace = ~0u;
     auto urma_drain = urma::DrainState::capture(jetty_state);
-    combine_reduce<kWorkspace, kLowLatency, kRMSNorm>(buffer, output, num_tokens, rank_idx, 2 * core_idx + 1, active_bank, prev_tokens, reduce, rms_weight, rms_eps, timer, [&]() __aicore__ {
+    combine_reduce<kWorkspace, kLowLatency, kRMSNorm, kEarlySetup>(buffer, output, num_tokens, rank_idx, 2 * core_idx + 1, active_bank, prev_tokens, reduce, rms_weight, rms_eps, timer, [&]() __aicore__ {
         while (epi.phase != sched::BlockPhase::kDone and
                (epi.phase == sched::BlockPhase::kNone or asc_load_dev(num_issued_gemms_ptr) > epi.num_completed_gemms))
             advance_epilogue(true);
